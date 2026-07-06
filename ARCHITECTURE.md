@@ -41,7 +41,8 @@ server) and the websocket message types — pure serde data, no IO, no async.
 
 The workspace's `default-members` are the native crates, so root-level
 `cargo build` / `cargo test` skip `ttr-web` (which compiles natively but pointlessly).
-The web artifact is built with `wasm-pack build crates/ttr-web`.
+The web artifact is built with
+`wasm-pack build crates/ttr-web --target web --out-dir www/pkg`.
 
 ### Why a pure engine crate
 
@@ -294,8 +295,15 @@ types:
 
 - `ClientMsg::{ListLobby, CreateGame { config }, Join { game, seat },
   Act { action }, SetPace { ms }, Leave, LoadReplay { name }, Seek { index }}`
-- `ServerMsg::{Lobby, GameStarted, State { view, legal }, SpectatorState { views },
-  Events { events }, GameOver { scores }, ReplayLoaded, ReplayState, Error}`
+- `ServerMsg::{Lobby, GameStarted, State { view, legal, last },
+  SpectatorState { views, last }, SeatsUpdate { open }, Events { events },
+  GameOver { scores }, ReplayLoaded, ReplayState, Error}`
+
+State pushes carry `last: Option<ActionView>` — the `(seat, action, note)` that
+produced this state — so every client can render a move ticker without consuming
+events. `SeatsUpdate` is pushed to everyone attached to a not-yet-started game
+whenever its open human seats change; the game starts (first state push) once
+`open` is empty.
 
 **Lobby and lifecycle.** The server hosts any number of concurrent games in a
 registry. `Lobby` (pushed on connect, re-requested with `ListLobby`) lists the map
@@ -319,9 +327,10 @@ runner writes, into the replays dir, so any played game can be reviewed.
 
 **Information discipline.** Clients are trusted (localhost), but the protocol still
 only sends each seat what its player may know: a seated client gets its own
-`PlayerView`, events redacted through `Event::redact_for`, and the legal-action list
+`PlayerView`, events redacted through `Event::redact_for`, the legal-action list
 only when it is that seat's turn — the legal list enumerates affordable `ClaimRoute`
-payments, which would leak the current player's hand if broadcast. Spectators are
+payments, which would leak the current player's hand if broadcast — and `last` with
+the bot note stripped (notes discuss the bot's hidden hand and tickets). Spectators are
 omniscient by design (observing bot play is the point): they get **every seat's
 view** (`SpectatorState { views }` — the union is full knowledge of hands and
 tickets, while deck order stays hidden) and unredacted events. This reuses
@@ -347,14 +356,28 @@ independence).
 
 | Module   | Contents                                                              |
 |----------|-----------------------------------------------------------------------|
+| `app`    | screen state machine (lobby / game / replay), message + UI dispatch   |
 | `net`    | websocket client, message (de)serialization                           |
+| `dom`    | element builder helpers, toasts                                       |
+| `fmt`    | colors, names, human-readable action text                             |
+| `lobby`  | live-game list, create-game form, replay list                         |
 | `board`  | SVG renderer: cities, route segments as click targets, claim coloring |
-| `hud`    | own hand and tickets, opponents' counters, face-up row, scores        |
-| `input`  | click route → payment chooser popup when multiple options             |
-| `replay` | scrub bar, step buttons, bot-note panel                               |
+| `hud`    | seat panels (hands/tickets where visible), face-up row, ticker, scores|
+| `input`  | legal-list indexing, payment chooser, ticket-keep chooser             |
+| `replay` | scrub bar, step buttons, autoplay, bot-note panel                     |
 
 The board renders purely from `(map, PlayerView)`; the same renderer serves play,
-spectate, and replay modes.
+spectate, and replay modes. Route cars are drawn by subdividing the route's `path`
+polyline into `length` equal-arclength rectangles. Rendering is a full rebuild of
+the DOM per state push, and event handling is fully delegated (two document-level
+listeners dispatching on `data-send` — a serialized `ClientMsg` sent verbatim — and
+`data-ui` local commands), so re-renders leak no closures. All actions a human
+sends come verbatim from the legal list, mirroring the bot contract.
+
+The static shell lives in `crates/ttr-web/www/` (`index.html`, `style.css`); the
+bundle is built into it with
+`wasm-pack build crates/ttr-web --target web --out-dir www/pkg`, and the server
+serves the result with `--static-dir crates/ttr-web/www`.
 
 ## Build order
 
@@ -395,3 +418,19 @@ Deliberate simplicities, cheap to change later because all types are shared:
 - The UI receives full `PlayerView` snapshots after every action rather than applying
   event diffs (TTR state is a few KB; simplicity wins).
 - No per-move timeout for humans; advisory-only budgets for bots.
+
+## Notes for polish
+
+ * When you hover over a starting ticket, it should highlight the two cities that are
+   on the ticket, and maybe also the shortest route between them. The choice of starting
+   ticket should not be in the way of the map.
+ * The built trains look too much like original routes. Maybe make the trains smaller
+   than the underlying routes so one can recognize them by the double outline?
+ * It should be possible to step through a replay using the arrow keys.
+ * It should be possible to play a replay from the perspective of a single user only,
+   and to annotate the replay with notes as to what should have been done in each
+   step.
+ * The replays folders should be collapsed by default, so tournaments with 100s of games
+   don't pollute everything.
+ * At some point we should have "bent" paths for the USA map. But kinda low priority since
+   it renders OK.

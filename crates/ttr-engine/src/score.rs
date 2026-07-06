@@ -66,6 +66,12 @@ pub fn final_scores(map: &Map, state: &GameState) -> Vec<FinalScore> {
     scores
 }
 
+/// Whether `routes` (one player's claimed set) connect `from` to `to`.
+/// The UI uses this to show ticket completion while a game is running.
+pub fn routes_connect(map: &Map, routes: &[RouteId], from: CityId, to: CityId) -> bool {
+    Reachability::new(map, routes).connected(from, to)
+}
+
 /// Union-find over cities via a player's claimed routes.
 struct Reachability {
     parent: Vec<CityId>,

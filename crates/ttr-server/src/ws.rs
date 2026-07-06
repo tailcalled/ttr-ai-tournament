@@ -10,7 +10,7 @@ use axum::response::Response;
 use tokio::sync::{mpsc, oneshot};
 use ttr_engine::{Action, GameState, Map, Ruleset};
 use ttr_protocol::{
-    ClientMsg, GameConfig, GameId, ReplayActionView, ReplayLine, SeatConfig, ServerMsg,
+    ActionView, ClientMsg, GameConfig, GameId, ReplayLine, SeatConfig, ServerMsg,
 };
 
 use crate::game::{Client, GameCmd, SeatRequest, spawn};
@@ -28,7 +28,7 @@ struct ReplaySession {
     ruleset: Ruleset,
     seed: u64,
     num_seats: u8,
-    actions: Vec<ReplayActionView>,
+    actions: Vec<ActionView>,
 }
 
 impl ReplaySession {
@@ -282,12 +282,12 @@ impl Conn {
         else {
             return self.error(format!("replay {name:?}: missing header"));
         };
-        let actions: Vec<ReplayActionView> = lines
+        let actions: Vec<ActionView> = lines
             .iter()
             .filter_map(|l| match l {
                 ReplayLine::Action {
                     seat, action, note, ..
-                } => Some(ReplayActionView {
+                } => Some(ActionView {
                     seat: *seat,
                     action: *action,
                     note: note.clone(),

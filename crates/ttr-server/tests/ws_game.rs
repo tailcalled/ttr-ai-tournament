@@ -119,13 +119,19 @@ async fn human_seat_plays_a_full_game_against_two_bots() {
     let mut acted = 0u32;
     let scores = loop {
         match client.recv().await {
-            ServerMsg::State { view, legal } => {
+            ServerMsg::State { view, legal, last } => {
                 assert_eq!(view.seat, 0, "a seated client only sees its own view");
+                // Bot notes discuss hidden information; seated clients get
+                // the producing action with the note stripped.
+                assert!(last.is_none_or(|a| a.note.is_none()), "note leak to a seat");
                 if !legal.is_empty() {
                     client.send(&ClientMsg::Act { action: legal[0] }).await;
                     acted += 1;
                     assert!(acted < 2000, "runaway game");
                 }
+            }
+            ServerMsg::SeatsUpdate { open } => {
+                assert!(open.is_empty(), "creator filled the only human seat");
             }
             ServerMsg::Events { events } => {
                 // Redaction: another seat's blind draw must hide the card.
@@ -221,15 +227,19 @@ async fn spectator_watches_a_bots_only_game_omnisciently() {
     assert_eq!(seat, None, "no human seat: creator spectates");
 
     let mut state_pushes = 0u32;
+    let mut noted_actions = 0u32;
     loop {
         match client.recv().await {
-            ServerMsg::SpectatorState { views } => {
+            ServerMsg::SpectatorState { views, last } => {
                 state_pushes += 1;
                 assert_eq!(views.len(), 2);
                 // Omniscience: every seat's own hand is visible, and the
                 // views agree on all public state.
                 assert_eq!(views[0].faceup, views[1].faceup);
                 assert_eq!(views[0].route_owner, views[1].route_owner);
+                if last.is_some_and(|a| a.note.is_some()) {
+                    noted_actions += 1;
+                }
             }
             ServerMsg::Events { events } => {
                 for e in &events {
@@ -247,6 +257,65 @@ async fn spectator_watches_a_bots_only_game_omnisciently() {
         }
     }
     assert!(state_pushes > 10);
+    assert!(noted_actions > 0, "spectators see bot notes live");
+
+    std::fs::remove_dir_all(&tmp).ok();
+}
+
+#[tokio::test]
+async fn waiting_game_pushes_seat_updates_until_it_starts() {
+    let tmp = std::env::temp_dir().join(format!("ttr-server-seats-{}", std::process::id()));
+    let url = start_server(tmp.join("replays-c")).await;
+
+    let mut alice = TestClient::connect(&url).await;
+    let ServerMsg::Lobby { .. } = alice.recv().await else {
+        panic!("expected lobby on connect");
+    };
+    alice
+        .send(&ClientMsg::CreateGame {
+            config: test_config(
+                vec![
+                    SeatConfig::Human,
+                    SeatConfig::Human,
+                    SeatConfig::Bot("random".into()),
+                ],
+                13,
+            ),
+        })
+        .await;
+    let ServerMsg::GameStarted { game, seat, .. } = alice.recv_skipping_events().await else {
+        panic!("expected GameStarted");
+    };
+    assert_eq!(seat, Some(0), "creator auto-seated at the first human seat");
+    let ServerMsg::SeatsUpdate { open } = alice.recv_skipping_events().await else {
+        panic!("expected SeatsUpdate after creator seated");
+    };
+    assert_eq!(open, [1], "one human seat still open; the game is waiting");
+
+    let mut bob = TestClient::connect(&url).await;
+    let ServerMsg::Lobby { .. } = bob.recv().await else {
+        panic!("expected lobby on connect");
+    };
+    bob.send(&ClientMsg::Join {
+        game,
+        seat: Some(1),
+    })
+    .await;
+    let ServerMsg::GameStarted { seat, .. } = bob.recv_skipping_events().await else {
+        panic!("expected GameStarted for the joiner");
+    };
+    assert_eq!(seat, Some(1));
+
+    // Both clients see the last seat fill, then the game starts.
+    for client in [&mut alice, &mut bob] {
+        let ServerMsg::SeatsUpdate { open } = client.recv_skipping_events().await else {
+            panic!("expected SeatsUpdate when the last seat fills");
+        };
+        assert!(open.is_empty());
+        let ServerMsg::State { .. } = client.recv_skipping_events().await else {
+            panic!("expected the first State push after start");
+        };
+    }
 
     std::fs::remove_dir_all(&tmp).ok();
 }

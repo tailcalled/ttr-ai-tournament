@@ -68,9 +68,10 @@ pub enum ClientMsg {
     Seek { index: u32 },
 }
 
-/// The action at a replay position, with the bot's annotation.
+/// An applied action with its seat and the acting bot's annotation: the
+/// action at a replay position, and the `last` field on live state pushes.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ReplayActionView {
+pub struct ActionView {
     pub seat: u8,
     pub action: Action,
     pub note: Option<String>,
@@ -96,12 +97,24 @@ pub enum ServerMsg {
     },
     /// Pushed to each seated client after every applied action (and on
     /// attach). `legal` is non-empty iff it is this client's turn to act.
+    /// `last` is the action that produced this state (`None` before the
+    /// first action) with the bot note stripped: notes discuss the bot's
+    /// hidden hand and tickets, which opponents may not see.
     State {
         view: PlayerView,
         legal: Vec<Action>,
+        last: Option<ActionView>,
     },
-    /// Spectator counterpart of `State`: one view per seat.
-    SpectatorState { views: Vec<PlayerView> },
+    /// Spectator counterpart of `State`: one view per seat, and the
+    /// producing action with its bot note intact (spectators are omniscient).
+    SpectatorState {
+        views: Vec<PlayerView>,
+        last: Option<ActionView>,
+    },
+    /// Pushed to everyone attached to a not-yet-started game whenever its
+    /// open human seats change (a player joined or left). The game starts —
+    /// first `State`/`SpectatorState` push — once `open` is empty.
+    SeatsUpdate { open: Vec<u8> },
     /// What `apply` returned, redacted per recipient (unredacted for
     /// spectators). Supplementary to `State`; clients need not apply them.
     Events { events: Vec<Event> },
@@ -117,7 +130,7 @@ pub enum ServerMsg {
     ReplayState {
         index: u32,
         views: Vec<PlayerView>,
-        last: Option<ReplayActionView>,
+        last: Option<ActionView>,
     },
     Error { message: String },
 }

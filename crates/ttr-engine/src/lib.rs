@@ -16,6 +16,6 @@ pub use apply::{Event, IllegalAction};
 pub use map::{City, CityId, Color, Map, MapError, Route, RouteId, Ticket, TicketId};
 pub use rng::GameRng;
 pub use ruleset::{LocoDrawRule, Ruleset};
-pub use score::{FinalScore, final_scores, longest_trail};
+pub use score::{FinalScore, final_scores, longest_trail, routes_connect};
 pub use state::{Card, GameState, Hand, PlayerState, TurnPhase};
 pub use view::{PlayerView, PublicPlayer, ViewPhase};

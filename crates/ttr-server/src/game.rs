@@ -16,8 +16,8 @@ use tokio::sync::{mpsc, oneshot};
 use ttr_bots::{Bot, bot_seed, create_bot};
 use ttr_engine::{Action, Event, GameState, Map, Ruleset};
 use ttr_protocol::{
-    GameConfig, GameId, GameInfo, REPLAY_SCHEMA, ReplayLine, SeatConfig, ServerMsg, win_shares,
-    write_jsonl,
+    ActionView, GameConfig, GameId, GameInfo, REPLAY_SCHEMA, ReplayLine, SeatConfig, ServerMsg,
+    win_shares, write_jsonl,
 };
 
 /// A connected websocket client, as the game task sees it.
@@ -80,6 +80,9 @@ pub struct Game {
     pace_ms: u64,
     fallback_bot: String,
     lines: Vec<ReplayLine>,
+    /// The most recently applied action, echoed on state pushes (with the
+    /// bot note stripped for seated clients: notes discuss hidden cards).
+    last: Option<ActionView>,
     info: Arc<Mutex<GameInfo>>,
     cmds: mpsc::UnboundedReceiver<GameCmd>,
     replays_dir: PathBuf,
@@ -146,6 +149,7 @@ pub fn spawn(
         pace_ms: config.pace_ms,
         fallback_bot: config.fallback_bot.clone(),
         lines,
+        last: None,
         info: info.clone(),
         cmds: rx,
         replays_dir,
@@ -198,6 +202,11 @@ impl Game {
                 .state
                 .apply(&self.map, &self.ruleset, action)
                 .expect("action was validated legal");
+            self.last = Some(ActionView {
+                seat,
+                action,
+                note: note.clone(),
+            });
             self.lines.push(ReplayLine::Action {
                 seat,
                 action,
@@ -236,6 +245,7 @@ impl Game {
                             c.send(ServerMsg::State {
                                 view: self.state.view(seat),
                                 legal: legal.to_vec(),
+                                last: self.last_noteless(),
                             });
                         }
                     } else {
@@ -323,6 +333,8 @@ impl Game {
                 });
                 if self.started {
                     self.send_state_to(seat, &client);
+                } else if seat.is_some() {
+                    self.broadcast_seats();
                 }
             }
             GameCmd::Detach { client_id } => {
@@ -350,6 +362,7 @@ impl Game {
                         self.slots[seat] = SeatSlot::Bot(Some(bot));
                     } else {
                         self.slots[seat] = SeatSlot::OpenHuman;
+                        self.broadcast_seats();
                     }
                 }
                 self.update_info();
@@ -384,6 +397,15 @@ impl Game {
         info.over = self.state.is_over();
     }
 
+    /// The last action with its bot note stripped, for seated clients:
+    /// notes discuss the bot's hidden hand and tickets.
+    fn last_noteless(&self) -> Option<ActionView> {
+        self.last.clone().map(|mut a| {
+            a.note = None;
+            a
+        })
+    }
+
     /// Push fresh state to everyone: each seated human its own view (legal
     /// list only for the seat that must act), spectators all views.
     fn broadcast_state(&self) {
@@ -399,6 +421,7 @@ impl Game {
                 c.send(ServerMsg::State {
                     view: self.state.view(seat as u8),
                     legal: if is_actor { legal.clone() } else { Vec::new() },
+                    last: self.last_noteless(),
                 });
             }
         }
@@ -409,6 +432,7 @@ impl Game {
             for c in &self.spectators {
                 c.send(ServerMsg::SpectatorState {
                     views: views.clone(),
+                    last: self.last.clone(),
                 });
             }
         }
@@ -426,14 +450,34 @@ impl Game {
                     } else {
                         Vec::new()
                     },
+                    last: self.last_noteless(),
                 });
             }
             None => {
                 let views = (0..self.slots.len())
                     .map(|s| self.state.view(s as u8))
                     .collect();
-                client.send(ServerMsg::SpectatorState { views });
+                client.send(ServerMsg::SpectatorState {
+                    views,
+                    last: self.last.clone(),
+                });
             }
+        }
+    }
+
+    /// Pre-start seat availability push: everyone attached to a waiting game
+    /// sees joins and leaves; the game starts once `open` is empty.
+    fn broadcast_seats(&self) {
+        let msg = ServerMsg::SeatsUpdate {
+            open: open_seats(&self.slots),
+        };
+        for slot in &self.slots {
+            if let SeatSlot::Human(c) = slot {
+                c.send(msg.clone());
+            }
+        }
+        for c in &self.spectators {
+            c.send(msg.clone());
         }
     }
 

@@ -7,6 +7,4 @@ mod replay;
 mod wire;
 
 pub use replay::{REPLAY_SCHEMA, ReplayLine, win_shares, write_jsonl};
-pub use wire::{
-    ClientMsg, GameConfig, GameId, GameInfo, ReplayActionView, SeatConfig, ServerMsg,
-};
+pub use wire::{ActionView, ClientMsg, GameConfig, GameId, GameInfo, SeatConfig, ServerMsg};
