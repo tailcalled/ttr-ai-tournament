@@ -1,0 +1,10 @@
+[package]
+name = "ttr-runner"
+version = "0.1.0"
+edition.workspace = true
+
+[dependencies]
+ttr-engine = { path = "../ttr-engine" }
+ttr-bots = { path = "../ttr-bots" }
+serde.workspace = true
+serde_json.workspace = true

@@ -3,7 +3,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::map::{Map, TicketId};
+use crate::map::{Map, RouteId, TicketId};
 use crate::rng::GameRng;
 use crate::state::{Card, GameState, Hand, PlayerState, TurnPhase, full_deck_counts};
 
@@ -96,6 +96,24 @@ impl GameState {
 }
 
 impl PlayerView {
+    /// Whether `route` is open for this seat to claim, ignoring cards and
+    /// trains: unclaimed, and not closed by the double-route rules. Mirrors
+    /// the engine-side `GameState::route_available`; bots use it to plan
+    /// toward routes they cannot afford yet.
+    pub fn route_claimable(&self, map: &Map, route: RouteId) -> bool {
+        if self.route_owner[route as usize].is_some() {
+            return false;
+        }
+        if let Some(twin) = map.routes[route as usize].double_with {
+            match self.route_owner[twin as usize] {
+                Some(owner) if owner == self.seat => return false,
+                Some(_) if self.num_players < map.double_route_min_players => return false,
+                _ => {}
+            }
+        }
+        true
+    }
+
     /// Sample a full `GameState` consistent with this view: pool the unseen
     /// cards and tickets, shuffle, and deal opponents hands and tickets of
     /// the known sizes. Intended for the viewing seat's own decision point.

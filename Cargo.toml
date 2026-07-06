@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/ttr-engine"]
+members = ["crates/ttr-engine", "crates/ttr-bots", "crates/ttr-runner"]
 
 [workspace.package]
 edition = "2024"

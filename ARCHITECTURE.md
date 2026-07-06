@@ -24,8 +24,8 @@ house rules.
 Cargo.toml                # virtual workspace
 crates/
   ttr-engine/             # pure rules; deps: serde, serde_json, rand, rand_chacha
-  ttr-bots/               # Bot trait + strategies; deps: ttr-engine, rand
-  ttr-runner/             # native tournament CLI; deps: engine, bots, serde_json
+  ttr-bots/               # Bot trait + strategies; deps: ttr-engine (RNG via engine's GameRng)
+  ttr-runner/             # native tournament CLI; deps: engine, bots, serde, serde_json
   ttr-server/             # axum server; deps: engine, bots, tokio, axum
   ttr-web/                # WASM UI; deps: engine, wasm-bindgen, web-sys, js-sys
 assets/maps/usa.json
@@ -199,19 +199,27 @@ or more is a load error). `color: "gray"` marks a gray route. The deck compositi
 
 `assets/maps/testmap.json` is a hand-made 10-city map used by the engine tests
 (small enough that random games exercise train exhaustion, ticket-deck depletion,
-and deck reshuffles); the real USA map lands with milestone 2, when tournament
-results start to matter.
+and deck reshuffles); the real USA map is milestone 2.5 — a data-entry task with its
+own validation tests, after which tournament results start to matter.
 
 ## Bots (`ttr-bots`)
 
 ```rust
 trait Bot {
     fn name(&self) -> &str;
-    fn act(&mut self, view: &PlayerView, legal: &[Action], budget: Option<Duration>) -> Action;
+    fn act(&mut self, map: &Map, view: &PlayerView, legal: &[Action],
+           budget: Option<Duration>) -> Action;
     fn note(&self) -> Option<String> { None }   // annotation for the replay log
 }
+
+fn create_bot(name: &str, map: &Map, seed: u64) -> Option<Box<dyn Bot>>;
 ```
 
+- Bots are constructed fresh per game through the `create_bot` factory: `map` at
+  construction allows precomputation (e.g. route adjacency), and `act` also takes
+  `&Map` so simple bots can stay plain data. The `seed` makes stochastic bots
+  deterministic per (game, seat) — a whole tournament is a pure function of its
+  configuration, independent of thread scheduling.
 - Synchronous by design; the async boundary is the server's problem.
 - `budget` is an advisory deadline: search bots use it to stop thinking. It is not
   enforced (you cannot preempt sync Rust); instead the runner records per-move elapsed
@@ -235,16 +243,30 @@ ttr-runner --map assets/maps/usa.json --locomotive-rule official \
 ```
 
 - `--locomotive-rule`: `official` | `unrestricted` | `second-blind`.
-- `--mode`: `melee` (main) | `duel` (1v1 round-robin).
-- **Paired seeds**: each seed is played once per seat-rotation of the same lineup, to
-  cancel draw luck. TTR variance is dominated by ticket draws; this roughly halves the
-  games needed for significance.
+- `--mode`: `melee` (main) | `duel` (1v1 round-robin, forces 2 players).
+- **Lineups**: melee plays every multiset of `--players` seats over the bot pool,
+  excluding pure mirrors (all seats the same bot — no ranking signal); duel plays
+  every unordered pair. Results are attributed per seat and aggregated by bot name.
+- **Paired seeds**: each game seed is played once per distinct seat-rotation of every
+  lineup, to cancel draw luck (rotations that coincide for lineups with repeated bots
+  would replay bit-identical games and are dropped). TTR variance is dominated by
+  ticket draws; this roughly halves the games needed for significance. `--games` is a
+  total budget, rounded up to whole paired blocks.
+- **Wins**: official tiebreakers — highest score, then most completed tickets, then
+  holding the longest-route bonus; a residual tie splits the win fractionally.
+  `summary.json` reports win rates and mean scores (mean score has far lower variance
+  and is the better statistic for house-rule comparisons).
 - Parallelism: one worker thread per core over a work queue (`std::thread`, no rayon).
-- Output: one JSONL replay per game — `(ruleset, map name, seed, seats, action log
-  with per-action bot notes and elapsed µs, final scores, per-player stats: tickets
-  completed/failed, routes claimed, longest route)` — plus `summary.json` with win
-  rates and mean scores. When both melee and duel results exist for the same bot pool,
-  the summary includes a rank-correlation report (does 1v1 predict melee?).
+- Output: one JSONL replay per game — header `(ruleset, embedded full map JSON, seed,
+  seats, mode)`, then the action log with per-action bot notes and elapsed µs, then
+  final scores with per-player stats (tickets completed/failed, routes claimed,
+  longest route). Replays embed the map in source form so they stay valid if the
+  asset file changes; readers re-validate through `Map::from_json` (the only door
+  into the `Map` type — it interns city ids and checks structure, which is why `Map`
+  itself is `Serialize`-only). Plus `summary.json` with the aggregates.
+- **`ttr-correlate`** (companion binary): rank-correlates any set of `summary.json`
+  files — does 1v1 predict melee? do rankings transfer across maps or loco rules? —
+  keeping the runner itself stateless across runs.
 
 ## Server (`ttr-server`)
 
@@ -301,8 +323,12 @@ Each milestone ends runnable and verified.
    seeded random-bot games terminate with card-conservation invariants held at every
    step); determinism test (same seed + action log replayed → identical final state).
 2. **Bots + runner.** The three bots, CLI, parallel execution, JSONL + summary.
-   Verify: 500-game melee and duel round-robins; GreedyRouteBot must beat RandomBot
-   decisively. *First strategy results land here, before any UI exists.*
+   Verify: 500-game melee and duel round-robins (on the test map); GreedyRouteBot
+   must beat RandomBot decisively. Also: bots always pick legal actions across all
+   loco rules, and summaries are identical across thread counts.
+2.5. **USA map.** `assets/maps/usa.json` with validation tests (city/route/ticket
+   counts, per-color totals, double-route pairs, spot checks). *First strategy
+   results that matter land here.*
 3. **Server + wire protocol.** Lobby, game loop, spectate pacing, replay loading.
    Verify: a scripted websocket client plays a full game as a human seat against two
    bots.

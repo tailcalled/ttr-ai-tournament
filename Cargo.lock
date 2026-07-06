@@ -155,6 +155,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "ttr-bots"
+version = "0.1.0"
+dependencies = [
+ "ttr-engine",
+]
+
+[[package]]
 name = "ttr-engine"
 version = "0.1.0"
 dependencies = [
@@ -162,6 +169,16 @@ dependencies = [
  "rand_chacha",
  "serde",
  "serde_json",
+]
+
+[[package]]
+name = "ttr-runner"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "ttr-bots",
+ "ttr-engine",
 ]
 
 [[package]]
