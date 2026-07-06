@@ -91,10 +91,13 @@ pub fn payment_chooser(map: &Map, route: RouteId, options: &[Action]) -> El {
         .child(modal)
 }
 
-/// Modal for the keep-tickets choice. Cannot be dismissed: a `KeepTickets`
-/// is the only legal move. `sel` is the current checkbox bitmask.
+/// Sidebar panel for the keep-tickets choice (not a modal: the map must
+/// stay visible while weighing tickets, and hovering an option highlights
+/// its cities and a cheapest path on the board). It cannot be dismissed —
+/// a `KeepTickets` is the only legal move. `sel` is the checkbox bitmask.
 pub fn ticket_chooser(
     map: &Map,
+    seat: u8,
     drawn: &[TicketId],
     min_keep: u8,
     sel: u8,
@@ -106,17 +109,17 @@ pub fn ticket_chooser(
     } else {
         "Choose tickets to keep"
     };
-    let mut modal = El::new("div")
-        .class("modal chooser")
-        .attr("data-ui", "noop")
+    let mut panel = El::new("div")
+        .class("chooser-panel")
         .child(El::new("h3").text(title));
     for (i, &t) in drawn.iter().enumerate() {
         let ticket = &map.tickets[t as usize];
         let on = sel & (1 << i) != 0;
-        modal = modal.child(
+        panel = panel.child(
             El::new("button")
                 .class(if on { "tick on" } else { "tick" })
                 .attr("data-ui", &format!("ticket:{i}"))
+                .attr("data-hover", &format!("ticket:{t}:{seat}"))
                 .text(&format!(
                     "{} {} – {} ({})",
                     if on { "☑" } else { "☐" },
@@ -127,9 +130,10 @@ pub fn ticket_chooser(
         );
     }
     let ok = keeps.contains(&sel);
-    let modal = modal
+    panel
         .child(El::new("div").class("hint").text(&format!(
-            "Keep at least {min_keep}; the rest go back under the deck."
+            "Keep at least {min_keep}; the rest go back under the deck. \
+             Hover a ticket to see it on the map."
         )))
         .child(
             El::new("button")
@@ -137,9 +141,5 @@ pub fn ticket_chooser(
                 .attr("data-ui", "keep")
                 .attr_if(!ok, "disabled", "")
                 .text(&format!("Keep {}", sel.count_ones())),
-        );
-    El::new("div")
-        .class("overlay")
-        .attr("data-ui", "noop")
-        .child(modal)
+        )
 }

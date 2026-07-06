@@ -12,6 +12,7 @@ use tower_http::services::ServeDir;
 
 pub mod game;
 pub mod state;
+pub mod tournament;
 pub mod ws;
 
 pub use state::AppState;

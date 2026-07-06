@@ -10,6 +10,7 @@
 mod app;
 mod board;
 mod dom;
+mod explorer;
 mod fmt;
 mod hud;
 mod input;
@@ -94,6 +95,45 @@ pub fn start() {
     doc.add_event_listener_with_callback("change", onchange.as_ref().unchecked_ref())
         .expect("change listener");
     onchange.forget();
+
+    // Hover targets carry `data-hover="ticket:<id>:<seat>"`. Moving onto
+    // anything without one clears the highlight, so no mouseout pairing is
+    // needed; the app only re-renders when the hovered ticket changes.
+    let onover = Closure::wrap(Box::new(|e: Event| {
+        let target = e
+            .target()
+            .and_then(|t| t.dyn_into::<Element>().ok())
+            .and_then(|el| el.closest("[data-hover]").ok().flatten())
+            .and_then(|host| host.get_attribute("data-hover"))
+            .and_then(|v| {
+                let mut parts = v.strip_prefix("ticket:")?.split(':');
+                let ticket = parts.next()?.parse().ok()?;
+                let seat = parts.next()?.parse().ok()?;
+                Some((ticket, seat))
+            });
+        app::with_app(|a| a.hover(target));
+    }) as Box<dyn FnMut(Event)>);
+    doc.add_event_listener_with_callback("mouseover", onover.as_ref().unchecked_ref())
+        .expect("mouseover listener");
+    onover.forget();
+
+    // Replay keyboard shortcuts. Form controls keep their native keys.
+    let onkey = Closure::wrap(Box::new(|e: web_sys::KeyboardEvent| {
+        if let Some(el) = e.target().and_then(|t| t.dyn_into::<Element>().ok())
+            && matches!(el.tag_name().as_str(), "INPUT" | "SELECT" | "TEXTAREA")
+        {
+            return;
+        }
+        let key = e.key();
+        let mut handled = false;
+        app::with_app(|a| handled = a.key(&key));
+        if handled {
+            e.prevent_default();
+        }
+    }) as Box<dyn FnMut(web_sys::KeyboardEvent)>);
+    doc.add_event_listener_with_callback("keydown", onkey.as_ref().unchecked_ref())
+        .expect("keydown listener");
+    onkey.forget();
 
     app::with_app(|a| a.render());
 }

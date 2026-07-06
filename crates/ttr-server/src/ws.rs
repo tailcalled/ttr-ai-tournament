@@ -1,6 +1,8 @@
 //! Per-connection websocket handling: parse `ClientMsg`, drive the lobby /
 //! in-game / replay-viewing modes, forward pushes from game tasks.
 
+use std::collections::BTreeMap;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
@@ -11,6 +13,7 @@ use tokio::sync::{mpsc, oneshot};
 use ttr_engine::{Action, GameState, Map, Ruleset};
 use ttr_protocol::{
     ActionView, ClientMsg, GameConfig, GameId, ReplayLine, SeatConfig, ServerMsg,
+    TournamentConfig,
 };
 
 use crate::game::{Client, GameCmd, SeatRequest, spawn};
@@ -29,6 +32,10 @@ struct ReplaySession {
     seed: u64,
     num_seats: u8,
     actions: Vec<ActionView>,
+    /// Sidecar file for human annotations (`<replay>.notes.json`). The
+    /// replay itself is never touched: it stays an immutable record.
+    notes_path: PathBuf,
+    notes: BTreeMap<u32, String>,
 }
 
 impl ReplaySession {
@@ -143,6 +150,46 @@ impl Conn {
                 },
                 _ => self.error("no replay loaded".into()),
             },
+            ClientMsg::Annotate { index, text } => self.annotate(index, text),
+            ClientMsg::StartTournament { config } => self.start_tournament(&config),
+        }
+    }
+
+    /// Store a human note at a replay position and persist the sidecar file.
+    /// The client updates its own copy optimistically; only failures answer.
+    fn annotate(&mut self, index: u32, text: String) {
+        let Mode::Replay(session) = &mut self.mode else {
+            return self.error("no replay loaded".into());
+        };
+        if index as usize > session.actions.len() {
+            return self.error(format!("annotate {index} beyond end"));
+        }
+        let text = text.trim().to_string();
+        if text.is_empty() {
+            session.notes.remove(&index);
+        } else {
+            session.notes.insert(index, text);
+        }
+        let result = if session.notes.is_empty() {
+            match std::fs::remove_file(&session.notes_path) {
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
+                _ => Ok(()),
+            }
+        } else {
+            serde_json::to_string_pretty(&session.notes)
+                .map_err(std::io::Error::other)
+                .and_then(|json| std::fs::write(&session.notes_path, json))
+        };
+        if let Err(e) = result {
+            self.error(format!("saving notes: {e}"));
+        }
+    }
+
+    fn start_tournament(&self, config: &TournamentConfig) {
+        match crate::tournament::start(&self.app, config) {
+            // The lobby push carries the new job so the client sees it start.
+            Ok(_name) => self.send(self.app.lobby_msg()),
+            Err(e) => self.error(e),
         }
     }
 
@@ -295,18 +342,31 @@ impl Conn {
                 _ => None,
             })
             .collect();
+        let notes_path = self
+            .app
+            .replays_dir
+            .join(name.strip_suffix(".jsonl").unwrap_or(name))
+            .with_extension("notes.json");
+        let notes: BTreeMap<u32, String> = std::fs::read_to_string(&notes_path)
+            .ok()
+            .and_then(|text| serde_json::from_str(&text).ok())
+            .unwrap_or_default();
         let session = ReplaySession {
             map: Arc::new(map),
             ruleset,
             seed,
             num_seats: seats.len() as u8,
             actions,
+            notes_path,
+            notes,
         };
         self.send(ServerMsg::ReplayLoaded {
             map: Box::new((*session.map).clone()),
             ruleset,
             seats,
             num_actions: session.actions.len() as u32,
+            actions: session.actions.iter().map(|a| (a.seat, a.action)).collect(),
+            notes: session.notes.iter().map(|(k, v)| (*k, v.clone())).collect(),
         });
         match session.seek(0) {
             Ok(msg) => self.send(msg),

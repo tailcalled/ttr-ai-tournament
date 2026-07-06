@@ -37,7 +37,8 @@ replays/                  # gitignored output
 
 `ttr-protocol` exists because `ttr-web` cannot depend on `ttr-server` (that would
 drag tokio/axum into WASM): it holds the JSONL replay format (shared by runner and
-server) and the websocket message types — pure serde data, no IO, no async.
+server), the websocket message types, and the `summary.json` shape (written by the
+runner, rendered by the web explorer) — pure serde data, no IO, no async.
 
 The workspace's `default-members` are the native crates, so root-level
 `cargo build` / `cargo test` skip `ttr-web` (which compiles natively but pointlessly).
@@ -63,7 +64,7 @@ time or players-as-processes; it is driven entirely by `apply(action)` from outs
 | `actions.rs` | `Action`, legal-move enumeration                                |
 | `apply.rs`   | `GameState::apply(&Ruleset, Action) -> Result<Vec<Event>, IllegalAction>` |
 | `view.rs`    | `PlayerView`, `determinize`                                     |
-| `score.rs`   | final scoring, longest-route DFS                                |
+| `score.rs`   | final scoring, longest-route DFS, `ticket_path` (UI hover hint) |
 | `rng.rs`     | seeded ChaCha wrapper, owned by `GameState`                     |
 
 ### Representation decisions
@@ -294,7 +295,8 @@ with `--static-dir`); `GET /ws` is the single websocket endpoint. The wire proto
 types:
 
 - `ClientMsg::{ListLobby, CreateGame { config }, Join { game, seat },
-  Act { action }, SetPace { ms }, Leave, LoadReplay { name }, Seek { index }}`
+  Act { action }, SetPace { ms }, Leave, LoadReplay { name }, Seek { index },
+  Annotate { index, text }, StartTournament { config }}`
 - `ServerMsg::{Lobby, GameStarted, State { view, legal, last },
   SpectatorState { views, last }, SeatsUpdate { open }, Events { events },
   GameOver { scores }, ReplayLoaded, ReplayState, Error}`
@@ -342,11 +344,34 @@ from `views[i]`, and the few-KB redundancy is irrelevant on localhost.
 before bot moves (still serving commands); adjustable live via `SetPace`.
 
 **Replays are scrubbed server-side**: `LoadReplay` parses a JSONL file and answers
-`ReplayLoaded` (map, ruleset, seats, action count); each `Seek { index }` rebuilds
+`ReplayLoaded` (map, ruleset, seats, action count, plus a notes-stripped
+`(seat, action)` list per position — the client builds jump-to-decision
+navigation from it without a `Seek` per probe); each `Seek { index }` rebuilds
 the state by re-applying the action prefix (correct by construction, thanks to
 determinism) and answers `ReplayState` with all seats' views plus the action and
 bot note at that position. Keeps the client dumb; latency is irrelevant on
 localhost. Stepping/autoplay is client-driven (a stream of `Seek`s).
+
+**Human annotations** (`Annotate { index, text }`) attach a reviewer note to a
+replay position ("what should have been done here"). They persist in a sidecar
+file next to the replay (`<name>.notes.json`, deleted when the last note is
+cleared) and ship in `ReplayLoaded`. The replay itself is never touched: it
+stays an immutable record, byte-identical to what the runner wrote, and the
+notes format can evolve independently. One serde wart worth remembering: the
+notes travel as `(u32, String)` pairs because `ServerMsg`'s internal tag makes
+serde buffer the content, which loses JSON's string-key→integer-key coercion
+for maps.
+
+**Tournament launcher** (`StartTournament { config }`): the server spawns the
+`ttr-runner` *binary* (expected next to the server executable) as a subprocess
+— the runner stays the single implementation of lineups/pairing, and the OS
+isolates its CPU load from the live-game loops (the server passes
+`--threads cores-2`). Output goes to `<replays>/<map>-<mode>-<rule>-s<seed>/`
+with the runner's stdout/stderr in `runner.log`. The server holds no channel
+to the child: progress is derived at lobby-query time by counting replay files
+in the output directory, and a `spawn_blocking` waiter records exit status.
+The lobby lists jobs (`TournamentInfo`) and every parsed `summary.json` found
+under the replays dir (`SummaryEntry`), which is what the explorer renders.
 
 ## Web UI (`ttr-web`)
 
@@ -354,25 +379,50 @@ No framework: `wasm-bindgen` + `web-sys`, building **SVG** DOM (not canvas — f
 hit-testing for clickable routes, CSS hover/selection styling, resolution
 independence).
 
-| Module   | Contents                                                              |
-|----------|-----------------------------------------------------------------------|
-| `app`    | screen state machine (lobby / game / replay), message + UI dispatch   |
-| `net`    | websocket client, message (de)serialization                           |
-| `dom`    | element builder helpers, toasts                                       |
-| `fmt`    | colors, names, human-readable action text                             |
-| `lobby`  | live-game list, create-game form, replay list                         |
-| `board`  | SVG renderer: cities, route segments as click targets, claim coloring |
-| `hud`    | seat panels (hands/tickets where visible), face-up row, ticker, scores|
-| `input`  | legal-list indexing, payment chooser, ticket-keep chooser             |
-| `replay` | scrub bar, step buttons, autoplay, bot-note panel                     |
+| Module     | Contents                                                              |
+|------------|-----------------------------------------------------------------------|
+| `app`      | screen state machine (lobby / game / replay / explorer), dispatch     |
+| `net`      | websocket client, message (de)serialization                           |
+| `dom`      | element builder helpers, toasts                                       |
+| `fmt`      | colors, names, human-readable action text                             |
+| `lobby`    | live-game list, create-game form, replay folders, tournaments panel   |
+| `board`    | SVG renderer: cities, route segments as click targets, claim coloring |
+| `hud`      | seat panels (hands/tickets where visible), face-up row, ticker, scores|
+| `input`    | legal-list indexing, payment chooser, ticket-keep chooser             |
+| `replay`   | scrub/step/autoplay, perspective, jump navigation, annotations        |
+| `explorer` | tournament summary tables, side-by-side comparison view               |
 
 The board renders purely from `(map, PlayerView)`; the same renderer serves play,
 spectate, and replay modes. Route cars are drawn by subdividing the route's `path`
-polyline into `length` equal-arclength rectangles. Rendering is a full rebuild of
-the DOM per state push, and event handling is fully delegated (two document-level
-listeners dispatching on `data-send` — a serialized `ClientMsg` sent verbatim — and
-`data-ui` local commands), so re-renders leak no closures. All actions a human
-sends come verbatim from the legal list, mirroring the bot contract.
+polyline into `length` equal-arclength rectangles; a claimed car is a smaller
+seat-colored *inset* on top of its route-colored slot, so the slot outline reads
+as a second border and built trains never look like unclaimed routes. Rendering
+is a full rebuild of the DOM per state push, and event handling is fully
+delegated (document-level listeners dispatching on `data-send` — a serialized
+`ClientMsg` sent verbatim — `data-ui` local commands, `data-hover` highlight
+targets, and a `keydown` handler), so re-renders leak no closures. All actions a
+human sends come verbatim from the legal list, mirroring the bot contract.
+
+Research-loop affordances (milestone 5):
+
+- **Ticket hover**: any ticket the viewer may see (`data-hover`) highlights its
+  endpoint cities and a cheapest *remaining* path on the board — the engine's
+  `ticket_path`, owned routes free, opponents' routes blocked — drawn as a
+  dashed suggestion, absent when the ticket is dead. The keep-tickets chooser
+  is a sidebar panel, not a modal: choosing tickets is exactly when the player
+  needs to study the map.
+- **Replay viewer**: ←/→/Space/Home/End step, pause and seek; a perspective
+  select re-renders the panels (and bot notes) as a single seat saw them —
+  judging a bot's move fairly requires its information set, not omniscience;
+  jump navigation (seat × action-kind filters over `ReplayLoaded`'s action
+  index); an annotation editor per position with quick links to every note.
+- **Lobby**: tournament replay folders collapsed behind a count; the
+  tournaments panel shows job progress (polled every 2s while one runs — the
+  poll patches text in place rather than re-rendering, so it cannot clobber a
+  half-filled form), tick-to-compare summaries, and the run-tournament form.
+- **Explorer**: one run shows full per-bot stats; several runs show win rate
+  and mean score side by side per bot, the run winners marked — the view that
+  answers "does the loco rule reorder the bots?".
 
 The static shell lives in `crates/ttr-web/www/` (`index.html`, `style.css`); the
 bundle is built into it with
@@ -401,9 +451,13 @@ Each milestone ends runnable and verified.
 4. **WASM UI, spectate first.** Board renderer + HUD against `State` pushes —
    watching live bot games is read-only and derisks all rendering. Then play mode
    (input), then the replay viewer with scrubbing and annotations.
-5. **Research-loop polish.** Whatever friction shows up in actual use; likely
-   jump-to-decision navigation in replays ("every turn where bot X drew tickets") and
-   richer summary stats.
+5. **Research-loop polish.** Train insets, ticket hover with path suggestion,
+   sidebar ticket chooser, replay keyboard/perspective/jump/annotations,
+   collapsed replay folders, tournament explorer with comparison view, and the
+   in-UI tournament launcher (runner subprocess). Verify: engine `ticket_path`
+   unit test; scripted-client tests for annotation persistence and a launched
+   tournament running to a listed summary; a Playwright smoke drive of every
+   new UI surface.
 
 Rationale: the action/phase design is validated by fuzzing before anything depends on
 it; tournament results (the actual goal) arrive at milestone 2; the riskiest UI work
@@ -421,16 +475,9 @@ Deliberate simplicities, cheap to change later because all types are shared:
 
 ## Notes for polish
 
- * When you hover over a starting ticket, it should highlight the two cities that are
-   on the ticket, and maybe also the shortest route between them. The choice of starting
-   ticket should not be in the way of the map.
- * The built trains look too much like original routes. Maybe make the trains smaller
-   than the underlying routes so one can recognize them by the double outline?
- * It should be possible to step through a replay using the arrow keys.
- * It should be possible to play a replay from the perspective of a single user only,
-   and to annotate the replay with notes as to what should have been done in each
-   step.
- * The replays folders should be collapsed by default, so tournaments with 100s of games
-   don't pollute everything.
- * At some point we should have "bent" paths for the USA map. But kinda low priority since
-   it renders OK.
+Milestone 5 absorbed the earlier list (ticket hover + path suggestion, train
+insets, replay keyboard/perspective/annotations, collapsed replay folders,
+tournament explorer + launcher). Still open:
+
+ * "Bent" paths for the USA map — pure map-data work, the format already
+   supports polylines. Low priority; it renders OK straight.

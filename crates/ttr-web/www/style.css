@@ -154,10 +154,19 @@ svg.board {
 /* ---- board svg ---- */
 .route .hit { fill: none; stroke: transparent; stroke-width: 14; stroke-linecap: round; }
 .route rect { stroke: rgba(0,0,0,.55); stroke-width: .8; }
-.route.owned rect { stroke: rgba(0,0,0,.35); }
+/* Built trains: a smaller seat-colored car inset in the route slot, so the
+   slot's own outline stays visible as a second border. */
+.route rect.train { stroke: rgba(0,0,0,.7); stroke-width: 1; }
+.route.owned rect:not(.train) { opacity: .55; }
 .route.can-claim { cursor: pointer; }
 .route.can-claim .hit { cursor: pointer; }
 .route.can-claim:hover rect, .route.sel rect { stroke: #fff; stroke-width: 1.8; }
+/* Hovered-ticket suggestion: dashed line along a cheapest remaining path. */
+.route .suggest-line {
+  fill: none; stroke: #1c4f9c; stroke-width: 3;
+  stroke-dasharray: 7 5; stroke-linecap: round;
+  opacity: .8; pointer-events: none;
+}
 .city .dot { fill: #f6efdd; stroke: #4a4136; stroke-width: 1.6; }
 .city .label {
   font-size: 10px; fill: #3c3527;
@@ -168,6 +177,9 @@ svg.board {
 .city .mark { fill: none; stroke-width: 2.5; }
 .city .mark.todo { stroke: #c77f2d; }
 .city .mark.done { stroke: #3d8a45; }
+.city .mark.hl { stroke: #1c4f9c; stroke-width: 3; stroke-dasharray: 5 4; }
+.ticket[data-hover], .tick[data-hover] { cursor: help; }
+.ticket[data-hover]:hover { color: #fff; }
 
 /* ---- modals ---- */
 .overlay {
@@ -198,9 +210,55 @@ table.scores { border-collapse: collapse; width: 100%; margin-bottom: 10px; }
 .scores tr.win td { background: #2b3a2e; }
 .scores .total { font-weight: 700; }
 
+/* ---- sidebar chooser (keep-tickets) ---- */
+.chooser-panel {
+  background: #2b3039;
+  border: 1px solid #4a5261;
+  border-left: 4px solid #ffd76d;
+  border-radius: 8px;
+  padding: 10px 12px;
+}
+.chooser-panel button { display: block; width: 100%; margin: 5px 0; text-align: left; }
+.chooser-panel button.confirm { text-align: center; margin-top: 10px; }
+
+/* ---- replay: annotations ---- */
+.notes-panel {
+  background: #262b33;
+  border: 1px solid #363d48;
+  border-radius: 8px;
+  padding: 8px 10px;
+  font-size: 12px;
+}
+.notes-panel h3 { font-size: 13px; margin: 0 0 6px; }
+.notes-panel textarea {
+  width: 100%; resize: vertical;
+  font: inherit;
+  background: #1f232a; color: #e6e2d8;
+  border: 1px solid #454c58; border-radius: 5px;
+  padding: 5px 7px;
+}
+.notes-panel button.confirm { margin-top: 6px; }
+.note-links { margin-top: 6px; }
+.note-links button { padding: 1px 4px; }
+
 /* ---- replay controls ---- */
-.controls .scrub { flex: 1; }
+.controls { flex-wrap: wrap; }
+.controls .scrub { flex: 1; min-width: 160px; }
 .controls button { min-width: 40px; text-align: center; }
+.controls .jump-label { margin-left: 10px; }
+
+/* ---- lobby: replay folders, tournaments ---- */
+.folder { display: block; width: 100%; text-align: left; color: #d8c9a3; }
+.job-row { display: flex; flex-direction: column; padding: 4px 0; border-bottom: 1px dotted #363d48; }
+.job-name { font-size: 12px; color: #cfd6e0; overflow-wrap: anywhere; }
+.tick.sum { display: block; width: 100%; text-align: left; font-size: 12px; }
+.botchecks { display: flex; align-items: center; gap: 4px; flex-wrap: wrap; }
+.botchecks label { margin-right: 8px; }
+.form-title { margin-top: 16px; border-top: 1px solid #343a44; padding-top: 12px; }
+
+/* ---- explorer ---- */
+.explorer .panel.wide { flex-basis: 100%; max-height: none; }
+.scores th.run-head { border-left: 1px solid #454c58; }
 
 /* ---- toasts ---- */
 #toasts {

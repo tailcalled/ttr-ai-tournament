@@ -319,3 +319,186 @@ async fn waiting_game_pushes_seat_updates_until_it_starts() {
 
     std::fs::remove_dir_all(&tmp).ok();
 }
+
+#[tokio::test]
+async fn replay_annotations_persist_and_actions_index_ships() {
+    let tmp = std::env::temp_dir().join(format!("ttr-server-notes-{}", std::process::id()));
+    let replays_dir = tmp.join("replays-d");
+    let url = start_server(replays_dir.clone()).await;
+    let mut client = TestClient::connect(&url).await;
+    let ServerMsg::Lobby { .. } = client.recv().await else {
+        panic!("expected lobby on connect");
+    };
+
+    // A quick bots-only game to produce a replay.
+    client
+        .send(&ClientMsg::CreateGame {
+            config: test_config(
+                vec![SeatConfig::Bot("greedy".into()), SeatConfig::Bot("random".into())],
+                17,
+            ),
+        })
+        .await;
+    loop {
+        if let ServerMsg::GameOver { .. } = client.recv_skipping_events().await {
+            break;
+        }
+    }
+    client.send(&ClientMsg::ListLobby).await;
+    let ServerMsg::Lobby { replays, .. } = client.recv_skipping_events().await else {
+        panic!("expected lobby");
+    };
+    let name = replays[0].clone();
+
+    async fn load(
+        client: &mut TestClient,
+        name: String,
+    ) -> (
+        u32,
+        Vec<(u8, ttr_engine::Action)>,
+        std::collections::BTreeMap<u32, String>,
+    ) {
+        client.send(&ClientMsg::LoadReplay { name }).await;
+        let ServerMsg::ReplayLoaded {
+            num_actions,
+            actions,
+            notes,
+            ..
+        } = client.recv_skipping_events().await
+        else {
+            panic!("expected ReplayLoaded");
+        };
+        let ServerMsg::ReplayState { .. } = client.recv_skipping_events().await else {
+            panic!("expected initial ReplayState");
+        };
+        (num_actions, actions, notes.into_iter().collect())
+    }
+
+    let (num_actions, actions, notes) = load(&mut client, name.clone()).await;
+    assert_eq!(actions.len() as u32, num_actions, "full action index ships");
+    assert!(notes.is_empty(), "fresh replay has no annotations");
+
+    // Annotate two positions; whitespace-only text is a delete (no-op here).
+    client
+        .send(&ClientMsg::Annotate {
+            index: 3,
+            text: "should have claimed the gray route".into(),
+        })
+        .await;
+    client
+        .send(&ClientMsg::Annotate {
+            index: num_actions,
+            text: "endgame note".into(),
+        })
+        .await;
+    client.send(&ClientMsg::Annotate { index: 5, text: "  ".into() }).await;
+
+    // Reload: the sidecar file, not session memory, must hold the notes.
+    let (_, _, notes) = load(&mut client, name.clone()).await;
+    assert_eq!(notes.len(), 2);
+    assert_eq!(notes[&3], "should have claimed the gray route");
+    assert_eq!(notes[&num_actions], "endgame note");
+    let sidecar = replays_dir.join(name.replace(".jsonl", ".notes.json"));
+    assert!(sidecar.exists(), "sidecar written next to the replay");
+
+    // Clearing every note removes the sidecar.
+    client.send(&ClientMsg::Annotate { index: 3, text: String::new() }).await;
+    client
+        .send(&ClientMsg::Annotate {
+            index: num_actions,
+            text: String::new(),
+        })
+        .await;
+    let (_, _, notes) = load(&mut client, name.clone()).await;
+    assert!(notes.is_empty());
+    assert!(!sidecar.exists(), "empty note set removes the sidecar");
+
+    // Tournament launcher validation surfaces as protocol errors.
+    client
+        .send(&ClientMsg::StartTournament {
+            config: ttr_protocol::TournamentConfig {
+                map: "testmap".into(),
+                bots: vec!["greedy".into(), "nosuchbot".into()],
+                mode: "melee".into(),
+                players: 3,
+                ruleset: Default::default(),
+                games: 10,
+                seed: Some(1),
+            },
+        })
+        .await;
+    let ServerMsg::Error { message } = client.recv().await else {
+        panic!("unknown bot must be rejected");
+    };
+    assert!(message.contains("nosuchbot"));
+
+    std::fs::remove_dir_all(&tmp).ok();
+}
+
+#[tokio::test]
+async fn launched_tournament_runs_to_a_summary() {
+    let tmp = std::env::temp_dir().join(format!("ttr-server-tour-{}", std::process::id()));
+    let replays_dir = tmp.join("replays-e");
+    let url = start_server(replays_dir.clone()).await;
+    let mut client = TestClient::connect(&url).await;
+    let ServerMsg::Lobby { tournaments, .. } = client.recv().await else {
+        panic!("expected lobby on connect");
+    };
+    assert!(tournaments.is_empty());
+
+    client
+        .send(&ClientMsg::StartTournament {
+            config: ttr_protocol::TournamentConfig {
+                map: "testmap".into(),
+                bots: vec!["random".into(), "greedy".into()],
+                mode: "duel".into(),
+                players: 2,
+                ruleset: Default::default(),
+                games: 4,
+                seed: Some(5),
+            },
+        })
+        .await;
+    // Success answers with a fresh lobby carrying the new job.
+    let ServerMsg::Lobby { tournaments, .. } = client.recv_skipping_events().await else {
+        panic!("expected lobby push after StartTournament");
+    };
+    assert_eq!(tournaments.len(), 1);
+    let job = tournaments[0].name.clone();
+    assert!(job.starts_with("testmap-duel-official-s5"));
+
+    // Poll (as the web client does) until the runner subprocess finishes.
+    let deadline = std::time::Instant::now() + Duration::from_secs(60);
+    let (replays, summaries) = loop {
+        assert!(std::time::Instant::now() < deadline, "tournament timed out");
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        client.send(&ClientMsg::ListLobby).await;
+        let ServerMsg::Lobby {
+            replays,
+            summaries,
+            tournaments,
+            ..
+        } = client.recv_skipping_events().await
+        else {
+            panic!("expected lobby");
+        };
+        let t = &tournaments[0];
+        if t.finished {
+            assert!(!t.failed, "runner failed; see runner.log under {job}");
+            assert!(t.done >= 4, "paired blocks round the budget up");
+            break (replays, summaries);
+        }
+    };
+    assert!(
+        replays.iter().filter(|r| r.starts_with(&format!("{job}/"))).count() >= 4,
+        "replays listed under the job folder"
+    );
+    let entry = summaries
+        .iter()
+        .find(|e| e.name == job)
+        .expect("summary parsed and listed");
+    assert_eq!(entry.summary.mode, "duel");
+    assert_eq!(entry.summary.bots.len(), 2);
+
+    std::fs::remove_dir_all(&tmp).ok();
+}

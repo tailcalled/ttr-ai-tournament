@@ -3,15 +3,16 @@
 //! TTR state is a few KB and updates are per-action; simplicity wins.
 
 use std::cell::RefCell;
+use std::collections::{BTreeMap, HashSet};
 use std::rc::Rc;
 
 use ttr_engine::{Action, FinalScore, Map, PlayerView, RouteId, TicketId, ViewPhase};
-use ttr_protocol::{ActionView, ClientMsg, GameId, ServerMsg};
+use ttr_protocol::{ActionView, ClientMsg, GameId, ServerMsg, SummaryEntry, TournamentInfo};
 use wasm_bindgen::JsCast;
 use wasm_bindgen::closure::Closure;
 
 use crate::net::Net;
-use crate::{dom, fmt, hud, input, lobby, replay};
+use crate::{dom, explorer, fmt, hud, input, lobby, replay};
 
 thread_local! {
     static APP: RefCell<Option<Rc<RefCell<App>>>> = const { RefCell::new(None) };
@@ -36,12 +37,16 @@ pub struct App {
     pub net: Net,
     pub screen: Screen,
     pub connected: bool,
+    /// Ticket under the pointer (`data-hover="ticket:<id>:<seat>"`): the
+    /// board highlights its cities and a suggested path while it is set.
+    pub hover: Option<(TicketId, u8)>,
 }
 
 pub enum Screen {
     Lobby(LobbyScreen),
     Game(GameScreen),
     Replay(ReplayScreen),
+    Explorer(ExplorerScreen),
 }
 
 #[derive(Default)]
@@ -49,6 +54,13 @@ pub struct LobbyScreen {
     pub data: Option<LobbyData>,
     /// Create-form seat list: `"human"` or a bot registry name.
     pub form_seats: Vec<String>,
+    /// Replay folders currently expanded (collapsed by default: tournament
+    /// runs hold hundreds of files).
+    pub open_folders: HashSet<String>,
+    /// Tournaments ticked for the explorer's comparison view.
+    pub sel_summaries: HashSet<String>,
+    /// A lobby re-request is scheduled (tournament progress polling).
+    pub polling: bool,
 }
 
 pub struct LobbyData {
@@ -56,6 +68,14 @@ pub struct LobbyData {
     pub bots: Vec<String>,
     pub games: Vec<ttr_protocol::GameInfo>,
     pub replays: Vec<String>,
+    pub summaries: Vec<SummaryEntry>,
+    pub tournaments: Vec<TournamentInfo>,
+}
+
+/// Tournament explorer: summary tables for the selected runs, side by side.
+/// Holds its own copy of the entries so leaving the lobby is harmless.
+pub struct ExplorerScreen {
+    pub entries: Vec<SummaryEntry>,
 }
 
 pub struct GameScreen {
@@ -145,10 +165,19 @@ pub struct ReplayScreen {
     pub num_actions: u32,
     pub index: u32,
     pub views: Vec<PlayerView>,
-    /// Formatted action text + bot note at the current position.
-    pub cur: Option<(String, Option<String>)>,
+    /// Acting seat, formatted action text, and bot note at this position.
+    pub cur: Option<(u8, String, Option<String>)>,
     pub playing: Option<Playing>,
     pub speed_ms: u32,
+    /// `Some(seat)` = watch as that seat: only its hand/tickets/notes show.
+    pub perspective: Option<u8>,
+    /// `(seat, action)` per position, for jump-to-decision navigation.
+    pub actions: Vec<(u8, Action)>,
+    /// Human annotations by position (persisted server-side in a sidecar).
+    pub notes: BTreeMap<u32, String>,
+    /// Jump filter: acting seat (`None` = any) and action kind.
+    pub jump_seat: Option<u8>,
+    pub jump_kind: String,
 }
 
 pub struct Playing {
@@ -157,7 +186,13 @@ pub struct Playing {
 }
 
 impl ReplayScreen {
-    fn new(map: Rc<Map>, labels: Vec<String>, num_actions: u32) -> ReplayScreen {
+    fn new(
+        map: Rc<Map>,
+        labels: Vec<String>,
+        num_actions: u32,
+        actions: Vec<(u8, Action)>,
+        notes: BTreeMap<u32, String>,
+    ) -> ReplayScreen {
         ReplayScreen {
             map,
             labels,
@@ -167,6 +202,11 @@ impl ReplayScreen {
             cur: None,
             playing: None,
             speed_ms: 600,
+            perspective: None,
+            actions,
+            notes,
+            jump_seat: None,
+            jump_kind: "any".to_string(),
         }
     }
 
@@ -213,6 +253,7 @@ impl App {
             net,
             screen: Screen::Lobby(LobbyScreen::default()),
             connected: true,
+            hover: None,
         }
     }
 
@@ -223,17 +264,38 @@ impl App {
                 bots,
                 games,
                 replays,
+                summaries,
+                tournaments,
             } => {
                 if let Screen::Lobby(s) = &mut self.screen {
                     if s.form_seats.is_empty() {
                         s.form_seats = lobby::default_seats(&bots);
                     }
-                    s.data = Some(LobbyData {
+                    let poll = tournaments.iter().any(|t| !t.finished) && !s.polling;
+                    let new = LobbyData {
                         maps,
                         bots,
                         games,
                         replays,
-                    });
+                        summaries,
+                        tournaments,
+                    };
+                    let patch_only = s
+                        .data
+                        .as_ref()
+                        .is_some_and(|old| lobby::same_except_progress(old, &new));
+                    s.data = Some(new);
+                    if poll {
+                        s.polling = true;
+                        schedule_lobby_poll();
+                    }
+                    if patch_only {
+                        // Update progress texts in place: a full re-render
+                        // would clobber whatever form the user is filling.
+                        let s = &*s;
+                        lobby::patch_tournaments(s, s.data.as_ref().expect("just set"));
+                        return;
+                    }
                 }
             }
             ServerMsg::GameStarted {
@@ -243,6 +305,7 @@ impl App {
                 seats,
                 ..
             } => {
+                self.hover = None;
                 self.screen = Screen::Game(GameScreen::new(game, Rc::new(*map), seat, seats));
             }
             ServerMsg::SeatsUpdate { open } => {
@@ -278,10 +341,18 @@ impl App {
                 map,
                 seats,
                 num_actions,
+                actions,
+                notes,
                 ..
             } => {
-                self.screen =
-                    Screen::Replay(ReplayScreen::new(Rc::new(*map), seats, num_actions));
+                self.hover = None;
+                self.screen = Screen::Replay(ReplayScreen::new(
+                    Rc::new(*map),
+                    seats,
+                    num_actions,
+                    actions,
+                    notes.into_iter().collect(),
+                ));
             }
             ServerMsg::ReplayState { index, views, last } => {
                 if let Screen::Replay(r) = &mut self.screen {
@@ -291,7 +362,11 @@ impl App {
                         let prev = (index == r.index + 1)
                             .then(|| r.views.first().map(|v| v.faceup.as_slice()))
                             .flatten();
-                        (fmt::action_text(&r.map, &r.labels, &av, prev), av.note)
+                        (
+                            av.seat,
+                            fmt::action_text(&r.map, &r.labels, &av, prev),
+                            av.note,
+                        )
                     });
                     r.index = index;
                     r.views = views;
@@ -319,6 +394,49 @@ impl App {
             "create" => {
                 lobby::submit_create(self);
                 return;
+            }
+            "runtournament" => {
+                lobby::submit_tournament(self);
+                return; // render on the lobby push that answers success
+            }
+            "folder" => {
+                if let Screen::Lobby(s) = &mut self.screen {
+                    if !s.open_folders.remove(arg) {
+                        s.open_folders.insert(arg.to_string());
+                    }
+                }
+            }
+            "selsum" => {
+                if let Screen::Lobby(s) = &mut self.screen {
+                    if !s.sel_summaries.remove(arg) {
+                        s.sel_summaries.insert(arg.to_string());
+                    }
+                }
+            }
+            "explore" => {
+                if let Screen::Lobby(s) = &self.screen
+                    && let Some(d) = &s.data
+                {
+                    // Ticked runs, or every run when nothing is ticked.
+                    let entries: Vec<_> = d
+                        .summaries
+                        .iter()
+                        .filter(|e| {
+                            s.sel_summaries.is_empty() || s.sel_summaries.contains(&e.name)
+                        })
+                        .cloned()
+                        .collect();
+                    if entries.is_empty() {
+                        dom::toast("no tournament summaries yet");
+                        return;
+                    }
+                    self.screen = Screen::Explorer(ExplorerScreen { entries });
+                }
+            }
+            "backlobby" => {
+                self.screen = Screen::Lobby(LobbyScreen::default());
+                self.net.send(&ClientMsg::ListLobby);
+                return; // render on the lobby reply
             }
             "addseat" => {
                 if let Screen::Lobby(s) = &mut self.screen
@@ -427,10 +545,54 @@ impl App {
             "seek" => {
                 if let Screen::Replay(r) = &mut self.screen {
                     r.stop();
-                    let index = if arg == "end" { r.num_actions } else { 0 };
+                    let index = if arg == "end" {
+                        r.num_actions
+                    } else {
+                        arg.parse().unwrap_or(0).min(r.num_actions)
+                    };
                     self.net.send(&ClientMsg::Seek { index });
                 }
                 return;
+            }
+            "jump" => {
+                if let Screen::Replay(r) = &mut self.screen
+                    && let Ok(dir) = arg.parse::<i64>()
+                {
+                    r.stop();
+                    let seat = r.jump_seat;
+                    let kind = r.jump_kind.clone();
+                    let hit = |p: u32| {
+                        let (s, a) = r.actions[p as usize - 1];
+                        seat.is_none_or(|want| want == s) && kind_matches(&kind, a)
+                    };
+                    // Positions run 1..=N; position p shows action p-1.
+                    let target = if dir > 0 {
+                        (r.index + 1..=r.num_actions).find(|&p| hit(p))
+                    } else {
+                        (1..r.index).rev().find(|&p| hit(p))
+                    };
+                    match target {
+                        Some(index) => self.net.send(&ClientMsg::Seek { index }),
+                        None => dom::toast("no matching move in that direction"),
+                    }
+                }
+                return;
+            }
+            "savenote" => {
+                if let Screen::Replay(r) = &mut self.screen {
+                    let text = dom::value_of("f-note");
+                    let trimmed = text.trim();
+                    if trimmed.is_empty() {
+                        r.notes.remove(&r.index);
+                    } else {
+                        r.notes.insert(r.index, trimmed.to_string());
+                    }
+                    // Optimistic: the server only answers on failure.
+                    self.net.send(&ClientMsg::Annotate {
+                        index: r.index,
+                        text,
+                    });
+                }
             }
             "play" => {
                 if let Screen::Replay(r) = &mut self.screen {
@@ -489,10 +651,54 @@ impl App {
                     s.form_seats[i] = value.to_string();
                 }
             }
+            "perspective" => {
+                if let Screen::Replay(r) = &mut self.screen {
+                    r.perspective = value.parse().ok();
+                    self.render(); // this select survives: it changes the whole layout
+                }
+            }
+            "jumpseat" => {
+                if let Screen::Replay(r) = &mut self.screen {
+                    r.jump_seat = value.parse().ok();
+                }
+            }
+            "jumpkind" => {
+                if let Screen::Replay(r) = &mut self.screen {
+                    r.jump_kind = value.to_string();
+                }
+            }
             _ => {}
         }
-        // No render: these controls hold their own state, and replacing a
-        // slider or select underneath the user's pointer is janky.
+        // No render (except where noted): these controls hold their own
+        // state, and replacing a slider or select under the pointer is janky.
+    }
+
+    /// Keyboard shortcuts (replay viewer only). Returns whether the key was
+    /// consumed, so the caller can `preventDefault` (Space scrolls, e.g.).
+    pub fn key(&mut self, key: &str) -> bool {
+        let Screen::Replay(r) = &mut self.screen else {
+            return false;
+        };
+        match key {
+            "ArrowLeft" => self.ui("step:-1"),
+            "ArrowRight" => self.ui("step:1"),
+            "Home" => self.ui("seek:0"),
+            "End" => self.ui("seek:end"),
+            " " => {
+                let playing = r.playing.is_some();
+                self.ui(if playing { "pause" } else { "play" });
+            }
+            _ => return false,
+        }
+        true
+    }
+
+    /// Pointer moved over (or off) a `data-hover` target.
+    pub fn hover(&mut self, target: Option<(TicketId, u8)>) {
+        if self.hover != target {
+            self.hover = target;
+            self.render();
+        }
     }
 
     pub fn disconnected(&mut self) {
@@ -503,8 +709,9 @@ impl App {
     pub fn render(&self) {
         let content = match &self.screen {
             Screen::Lobby(s) => lobby::render(s),
-            Screen::Game(g) => hud::render_game(g),
-            Screen::Replay(r) => replay::render(r),
+            Screen::Game(g) => hud::render_game(g, self.hover),
+            Screen::Replay(r) => replay::render(r, self.hover),
+            Screen::Explorer(x) => explorer::render(x),
         };
         let wrapped = dom::El::new("div").class("screen").child(content).child_if(
             !self.connected,
@@ -518,4 +725,33 @@ impl App {
         );
         dom::mount(wrapped);
     }
+}
+
+/// Jump-filter kinds, as offered by the replay controls.
+fn kind_matches(kind: &str, action: Action) -> bool {
+    match kind {
+        "claim" => matches!(action, Action::ClaimRoute { .. }),
+        "draw" => matches!(action, Action::DrawFaceUp(_) | Action::DrawBlind),
+        "tickets" => matches!(action, Action::DrawTickets | Action::KeepTickets(_)),
+        "pass" => matches!(action, Action::Pass),
+        _ => true,
+    }
+}
+
+/// Re-request the lobby in 2s to track tournament progress. Each `Lobby`
+/// response schedules at most one follow-up (guarded by `polling`), so the
+/// chain never stacks and dies out when the user leaves the lobby.
+fn schedule_lobby_poll() {
+    let cb = Closure::once_into_js(|| {
+        with_app(|app| {
+            match &mut app.screen {
+                Screen::Lobby(s) => s.polling = false,
+                _ => return,
+            }
+            app.net.send(&ClientMsg::ListLobby);
+        });
+    });
+    dom::window()
+        .set_timeout_with_callback_and_timeout_and_arguments_0(cb.as_ref().unchecked_ref(), 2000)
+        .expect("poll timeout");
 }

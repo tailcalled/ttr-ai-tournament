@@ -22,6 +22,10 @@ pub struct BoardCtx<'a> {
     pub selected: Option<RouteId>,
     /// City rings for the viewer's ticket endpoints: `true` = ticket done.
     pub marks: &'a HashMap<CityId, bool>,
+    /// Hovered-ticket highlight: its endpoint cities and a cheapest
+    /// remaining path between them (empty when unreachable).
+    pub hl_cities: &'a [CityId],
+    pub hl_routes: &'a [RouteId],
 }
 
 pub fn render(ctx: &BoardCtx<'_>) -> El {
@@ -44,6 +48,15 @@ pub fn render(ctx: &BoardCtx<'_>) -> El {
     }
     for (i, city) in map.cities.iter().enumerate() {
         let mut g = El::svg("g").class("city");
+        if ctx.hl_cities.contains(&(i as CityId)) {
+            g = g.child(
+                El::svg("circle")
+                    .class("mark hl")
+                    .attr("cx", &fx(city.x))
+                    .attr("cy", &fx(city.y))
+                    .attr("r", "11"),
+            );
+        }
         if let Some(&done) = ctx.marks.get(&(i as CityId)) {
             g = g.child(
                 El::svg("circle")
@@ -91,28 +104,46 @@ fn render_route(ctx: &BoardCtx<'_>, id: RouteId, route: &Route) -> El {
     }
     let mut g = El::svg("g").class(&class);
 
-    let fill = match owner {
-        Some(seat) => fmt::seat_color(seat),
-        None => fmt::color_hex(route.color),
-    };
+    // Every car draws its route-colored slot; a claimed car adds a smaller
+    // seat-colored train inset on top, so the slot outline stays visible as
+    // a second border and built trains read differently from empty routes.
     for (cx, cy, angle, len) in cars(&pts, route.length) {
         let w = (len - 3.5).max(3.0);
+        let place = format!("translate({} {}) rotate({})", fx(cx), fx(cy), fx(angle));
         g = g.child(
             El::svg("rect")
                 .attr("x", &fx(-w / 2.0))
-                .attr("y", if owner.is_some() { "-5" } else { "-4" })
+                .attr("y", "-4")
                 .attr("width", &fx(w))
-                .attr("height", if owner.is_some() { "10" } else { "8" })
-                .attr("rx", if owner.is_some() { "3" } else { "1.5" })
-                .attr("fill", fill)
-                .attr(
-                    "transform",
-                    &format!("translate({} {}) rotate({})", fx(cx), fx(cy), fx(angle)),
-                ),
+                .attr("height", "8")
+                .attr("rx", "1.5")
+                .attr("fill", fmt::color_hex(route.color))
+                .attr("transform", &place),
         );
+        if let Some(seat) = owner {
+            let tw = (w - 3.0).max(2.0);
+            g = g.child(
+                El::svg("rect")
+                    .class("train")
+                    .attr("x", &fx(-tw / 2.0))
+                    .attr("y", "-2.5")
+                    .attr("width", &fx(tw))
+                    .attr("height", "5")
+                    .attr("rx", "1")
+                    .attr("fill", fmt::seat_color(seat))
+                    .attr("transform", &place),
+            );
+        }
     }
 
     let points: Vec<String> = pts.iter().map(|p| format!("{},{}", fx(p.0), fx(p.1))).collect();
+    if ctx.hl_routes.contains(&id) {
+        g = g.child(
+            El::svg("polyline")
+                .class("suggest-line")
+                .attr("points", &points.join(" ")),
+        );
+    }
     let mut hit = El::svg("polyline")
         .class("hit")
         .attr("points", &points.join(" "));

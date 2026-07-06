@@ -860,3 +860,49 @@ fn determinize_matches_view_accounting() {
         );
     }
 }
+
+#[test]
+fn ticket_path_prefers_cheap_and_respects_ownership() {
+    let map = test_map();
+    let alpha = map.city_index("alpha").unwrap();
+    let george = map.city_index("george").unwrap();
+    let mut owner: Vec<Option<u8>> = vec![None; map.routes.len()];
+
+    // Unclaimed board: alpha–hotel(2) + hotel–india(3) + india–george(5) = 10
+    // beats every alternative (the cheapest rival is 12 via carson).
+    let path = ticket_path(&map, &owner, Some(0), alpha, george).unwrap();
+    let expect = |from, to, color| route_id(&map, from, to, color);
+    assert_eq!(
+        path,
+        vec![
+            expect("alpha", "hotel", None),
+            expect("hotel", "india", Some(Color::White)),
+            expect("india", "george", None),
+        ]
+    );
+
+    // An opponent blocking that corridor forces the carson detour.
+    owner[expect("hotel", "india", Some(Color::White)) as usize] = Some(1);
+    let path = ticket_path(&map, &owner, Some(0), alpha, george).unwrap();
+    assert_eq!(
+        path,
+        vec![
+            expect("alpha", "carson", Some(Color::Red)),
+            expect("carson", "foxtrot", Some(Color::Purple)),
+            expect("foxtrot", "george", Some(Color::White)),
+        ]
+    );
+
+    // Owning a route makes it free: with foxtrot–george already claimed by
+    // seat 0, that detour costs 2 + 4 + 0 = 6 and stays optimal even after
+    // small rivals; the returned path still includes the owned route.
+    owner[expect("foxtrot", "george", Some(Color::White)) as usize] = Some(0);
+    let path = ticket_path(&map, &owner, Some(0), alpha, george).unwrap();
+    assert!(path.contains(&expect("foxtrot", "george", Some(Color::White))));
+
+    // Cut every remaining door into george: no path.
+    owner[expect("foxtrot", "george", Some(Color::White)) as usize] = Some(1);
+    owner[expect("india", "george", None) as usize] = Some(1);
+    owner[expect("julie", "george", Some(Color::Red)) as usize] = Some(1);
+    assert_eq!(ticket_path(&map, &owner, Some(0), alpha, george), None);
+}

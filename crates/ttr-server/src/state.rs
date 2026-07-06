@@ -1,5 +1,5 @@
-//! Shared server state: the game registry and the lobby listing (maps, bots,
-//! running games, replay files).
+//! Shared server state: the game registry, launched tournament jobs, and
+//! the lobby listing (maps, bots, running games, replay files, summaries).
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicU32, AtomicU64};
 use std::sync::{Arc, Mutex};
 
 use tokio::sync::mpsc;
-use ttr_protocol::{GameId, GameInfo, ServerMsg};
+use ttr_protocol::{GameId, GameInfo, ServerMsg, Summary, SummaryEntry, TournamentInfo};
 
 use crate::game::GameCmd;
 
@@ -16,10 +16,22 @@ pub struct GameHandle {
     pub info: Arc<Mutex<GameInfo>>,
 }
 
+/// A `ttr-runner` subprocess launched by this server. Progress is derived
+/// at query time by counting replay files in its output directory.
+pub struct TournamentJob {
+    /// Output directory name under the replays dir.
+    pub name: String,
+    /// Requested game budget (the runner may round it up).
+    pub total: u64,
+    /// `(finished, failed)`, set by the task waiting on the child process.
+    pub status: Arc<Mutex<(bool, bool)>>,
+}
+
 pub struct AppState {
     pub maps_dir: PathBuf,
     pub replays_dir: PathBuf,
     pub games: Mutex<HashMap<GameId, GameHandle>>,
+    pub tournaments: Mutex<Vec<TournamentJob>>,
     pub next_game_id: AtomicU32,
     pub next_client_id: AtomicU64,
 }
@@ -30,6 +42,7 @@ impl AppState {
             maps_dir,
             replays_dir,
             games: Mutex::new(HashMap::new()),
+            tournaments: Mutex::new(Vec::new()),
             next_game_id: AtomicU32::new(1),
             next_client_id: AtomicU64::new(1),
         }
@@ -49,7 +62,36 @@ impl AppState {
             bots: ttr_bots::BOT_NAMES.iter().map(|s| s.to_string()).collect(),
             games,
             replays: list_replays(&self.replays_dir),
+            summaries: list_summaries(&self.replays_dir),
+            tournaments: self.tournament_infos(),
         }
+    }
+
+    fn tournament_infos(&self) -> Vec<TournamentInfo> {
+        self.tournaments
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|job| {
+                let (finished, failed) = *job.status.lock().unwrap();
+                let dir = self.replays_dir.join(&job.name);
+                let done = std::fs::read_dir(&dir)
+                    .map(|entries| {
+                        entries
+                            .flatten()
+                            .filter(|e| e.path().extension().is_some_and(|x| x == "jsonl"))
+                            .count() as u64
+                    })
+                    .unwrap_or(0);
+                TournamentInfo {
+                    name: job.name.clone(),
+                    done,
+                    total: job.total,
+                    finished,
+                    failed,
+                }
+            })
+            .collect()
     }
 }
 
@@ -93,5 +135,37 @@ fn list_replays(root: &Path) -> Vec<String> {
     let mut out = Vec::new();
     walk(root, root, 0, &mut out);
     out.sort();
+    out
+}
+
+/// Parsed `summary.json` files under the replays dir (same depth limit as
+/// the replay walk), named by their directory relative to the root.
+fn list_summaries(root: &Path) -> Vec<SummaryEntry> {
+    fn walk(root: &Path, dir: &Path, depth: u32, out: &mut Vec<SummaryEntry>) {
+        if depth > 3 {
+            return;
+        }
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return;
+        };
+        for e in entries.flatten() {
+            let p = e.path();
+            if p.is_dir() {
+                walk(root, &p, depth + 1, out);
+            } else if p.file_name().is_some_and(|n| n == "summary.json")
+                && let Ok(text) = std::fs::read_to_string(&p)
+                && let Ok(summary) = serde_json::from_str::<Summary>(&text)
+                && let Some(name) = dir.strip_prefix(root).ok().and_then(|r| r.to_str())
+            {
+                out.push(SummaryEntry {
+                    name: name.to_string(),
+                    summary,
+                });
+            }
+        }
+    }
+    let mut out = Vec::new();
+    walk(root, root, 0, &mut out);
+    out.sort_by(|a, b| a.name.cmp(&b.name));
     out
 }

@@ -4,7 +4,12 @@
 //! no IO, no async — so it compiles for both native and WASM.
 
 mod replay;
+mod summary;
 mod wire;
 
 pub use replay::{REPLAY_SCHEMA, ReplayLine, win_shares, write_jsonl};
-pub use wire::{ActionView, ClientMsg, GameConfig, GameId, GameInfo, SeatConfig, ServerMsg};
+pub use summary::{BotSummary, Summary};
+pub use wire::{
+    ActionView, ClientMsg, GameConfig, GameId, GameInfo, SeatConfig, ServerMsg, SummaryEntry,
+    TournamentConfig, TournamentInfo,
+};

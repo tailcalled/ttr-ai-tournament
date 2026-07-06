@@ -4,7 +4,10 @@
 
 use std::collections::HashMap;
 
-use ttr_engine::{Action, CityId, FinalScore, Map, PlayerView, RouteId, ViewPhase, routes_connect};
+use ttr_engine::{
+    Action, CityId, FinalScore, Map, PlayerView, RouteId, TicketId, ViewPhase, routes_connect,
+    ticket_path,
+};
 use ttr_protocol::win_shares;
 
 use crate::app::GameScreen;
@@ -12,20 +15,49 @@ use crate::dom::El;
 use crate::input::{self, LegalIndex};
 use crate::{board, fmt};
 
-pub fn render_game(g: &GameScreen) -> El {
+pub fn render_game(g: &GameScreen, hover: Option<(TicketId, u8)>) -> El {
     let Some(v0) = g.views.first() else {
         return waiting_screen(g);
     };
     let li = input::index_legal(&g.legal);
     let my_turn = !g.legal.is_empty();
     let marks = own_ticket_marks(g, v0);
+    let (hl_cities, hl_routes) = hover_highlight(&g.map, v0, hover);
     let ctx = board::BoardCtx {
         map: &g.map,
         view: v0,
         claims: &li.claims,
         selected: g.chooser,
         marks: &marks,
+        hl_cities: &hl_cities,
+        hl_routes: &hl_routes,
     };
+
+    // The keep-tickets chooser lives in the sidebar, not a modal: choosing
+    // tickets is exactly when the player needs to study the map.
+    let choosing = g.my_choosing().map(|drawn| {
+        let min_keep = match &v0.phase {
+            ViewPhase::ChoosingTickets { min_keep, .. } => *min_keep,
+            _ => 1,
+        };
+        input::ticket_chooser(
+            &g.map,
+            g.seat.unwrap_or(v0.current),
+            drawn,
+            min_keep,
+            g.ticket_sel,
+            &li.keeps,
+            v0.in_setup,
+        )
+    });
+
+    let mut sidebar = El::new("div").class("sidebar");
+    if let Some(chooser) = choosing {
+        sidebar = sidebar.child(chooser);
+    }
+    sidebar = sidebar
+        .child(seat_panels(&g.map, &g.labels, &g.views, g.seat))
+        .child_if(!g.log.is_empty(), || ticker(&g.log));
 
     let mut root = El::new("div")
         .class("game")
@@ -34,12 +66,7 @@ pub fn render_game(g: &GameScreen) -> El {
             El::new("div")
                 .class("main")
                 .child(El::new("div").class("board-wrap").child(board::render(&ctx)))
-                .child(
-                    El::new("div")
-                        .class("sidebar")
-                        .child(seat_panels(&g.map, &g.labels, &g.views, g.seat))
-                        .child_if(!g.log.is_empty(), || ticker(&g.log)),
-                ),
+                .child(sidebar),
         )
         .child(bottombar(g, v0, &li, my_turn));
 
@@ -50,26 +77,32 @@ pub fn render_game(g: &GameScreen) -> El {
             &input::claims_for(&g.legal, route),
         ));
     }
-    if let Some(drawn) = g.my_choosing() {
-        let min_keep = match &v0.phase {
-            ViewPhase::ChoosingTickets { min_keep, .. } => *min_keep,
-            _ => 1,
-        };
-        root = root.child(input::ticket_chooser(
-            &g.map,
-            drawn,
-            min_keep,
-            g.ticket_sel,
-            &li.keeps,
-            v0.in_setup,
-        ));
-    }
     if let Some(scores) = &g.scores
         && g.show_scores
     {
         root = root.child(scores_overlay(&g.labels, scores));
     }
     root
+}
+
+/// Board highlight for a hovered ticket (`(ticket, seat)` from a
+/// `data-hover` attribute): its endpoint cities, plus a cheapest remaining
+/// path from that seat's perspective — owned routes free, opponents'
+/// blocked. No path when the ticket is no longer completable.
+pub fn hover_highlight(
+    map: &Map,
+    v0: &PlayerView,
+    hover: Option<(TicketId, u8)>,
+) -> (Vec<CityId>, Vec<RouteId>) {
+    let Some((t, seat)) = hover else {
+        return (Vec::new(), Vec::new());
+    };
+    let Some(ticket) = map.tickets.get(t as usize) else {
+        return (Vec::new(), Vec::new());
+    };
+    let routes = ticket_path(map, &v0.route_owner, Some(seat), ticket.from, ticket.to)
+        .unwrap_or_default();
+    (vec![ticket.from, ticket.to], routes)
 }
 
 fn waiting_screen(g: &GameScreen) -> El {
@@ -309,6 +342,7 @@ fn seat_panel(
         list = list.child(
             El::new("div")
                 .class(if done { "ticket done" } else { "ticket" })
+                .attr("data-hover", &format!("ticket:{t}:{i}"))
                 .text(&format!(
                     "{} {} – {} ({})",
                     if done { "✓" } else { "✗" },

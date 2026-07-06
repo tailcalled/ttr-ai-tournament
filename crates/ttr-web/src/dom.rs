@@ -32,9 +32,18 @@ pub fn element_value(el: &Element) -> String {
         input.value()
     } else if let Some(select) = el.dyn_ref::<web_sys::HtmlSelectElement>() {
         select.value()
+    } else if let Some(area) = el.dyn_ref::<web_sys::HtmlTextAreaElement>() {
+        area.value()
     } else {
         String::new()
     }
+}
+
+/// Whether the checkbox with this id is checked; `false` if missing.
+pub fn checked_of(id: &str) -> bool {
+    by_id(id)
+        .and_then(|el| el.dyn_into::<web_sys::HtmlInputElement>().ok())
+        .is_some_and(|i| i.checked())
 }
 
 /// Chainable element builder.

@@ -72,6 +72,67 @@ pub fn routes_connect(map: &Map, routes: &[RouteId], from: CityId, to: CityId) -
     Reachability::new(map, routes).connected(from, to)
 }
 
+/// Cheapest way for `seat` to finish connecting `from` to `to`: routes the
+/// seat already owns cost nothing, unclaimed routes cost their length, and
+/// routes owned by anyone else are impassable (a double route's free half
+/// is its own entry, so it stays usable). Returns the route ids of one
+/// cheapest path, or `None` when the cities can no longer be connected.
+/// The UI uses this to sketch a ticket's remaining work on hover.
+pub fn ticket_path(
+    map: &Map,
+    route_owner: &[Option<u8>],
+    seat: Option<u8>,
+    from: CityId,
+    to: CityId,
+) -> Option<Vec<RouteId>> {
+    let n = map.cities.len();
+    let mut dist = vec![u32::MAX; n];
+    let mut via: Vec<Option<RouteId>> = vec![None; n];
+    let mut heap = std::collections::BinaryHeap::new();
+    dist[from as usize] = 0;
+    heap.push(std::cmp::Reverse((0u32, from)));
+    while let Some(std::cmp::Reverse((d, city))) = heap.pop() {
+        if d > dist[city as usize] {
+            continue;
+        }
+        if city == to {
+            break;
+        }
+        for (id, route) in map.routes.iter().enumerate() {
+            let next = if route.from == city {
+                route.to
+            } else if route.to == city {
+                route.from
+            } else {
+                continue;
+            };
+            let cost = match route_owner[id] {
+                Some(o) if seat == Some(o) => 0,
+                Some(_) => continue,
+                None => route.length as u32,
+            };
+            if d + cost < dist[next as usize] {
+                dist[next as usize] = d + cost;
+                via[next as usize] = Some(id as RouteId);
+                heap.push(std::cmp::Reverse((d + cost, next)));
+            }
+        }
+    }
+    if dist[to as usize] == u32::MAX {
+        return None;
+    }
+    let mut path = Vec::new();
+    let mut city = to;
+    while city != from {
+        let id = via[city as usize].expect("predecessor on reached city");
+        path.push(id);
+        let r = &map.routes[id as usize];
+        city = if r.from == city { r.to } else { r.from };
+    }
+    path.reverse();
+    Some(path)
+}
+
 /// Union-find over cities via a player's claimed routes.
 struct Reachability {
     parent: Vec<CityId>,
