@@ -1,0 +1,123 @@
+//! The websocket protocol. One socket, JSON text frames, tagged enums.
+//!
+//! Information discipline (clients are trusted, but the protocol still only
+//! sends each seat what its player may know): a seated client receives its
+//! own [`PlayerView`] and per-seat-redacted events, and the legal-action list
+//! only when it is that seat's turn (legal claims enumerate affordable
+//! payments, which would leak the current player's hand if broadcast).
+//! Spectators and the replay viewer are omniscient: they receive every seat's
+//! view (the union is full knowledge of hands and tickets; deck order stays
+//! hidden) and unredacted events.
+
+use serde::{Deserialize, Serialize};
+use ttr_engine::{Action, Event, FinalScore, Map, PlayerView, Ruleset};
+
+pub type GameId = u32;
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SeatConfig {
+    Human,
+    /// A bot registry name (`ttr_bots::BOT_NAMES`).
+    Bot(String),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GameConfig {
+    /// A map name from [`ServerMsg::Lobby`] (asset file stem, e.g. `"usa"`).
+    pub map: String,
+    pub ruleset: Ruleset,
+    pub seats: Vec<SeatConfig>,
+    /// `None` = server entropy. Either way the seed is recorded in the replay.
+    pub seed: Option<u64>,
+    /// Bot substituted for a human seat that disconnects or leaves mid-game.
+    pub fallback_bot: String,
+    /// Initial delay between bot moves, for spectating; `SetPace` adjusts it.
+    pub pace_ms: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GameInfo {
+    pub id: GameId,
+    pub map: String,
+    /// Bot registry name or `"human"` per seat.
+    pub seats: Vec<String>,
+    /// Human seats not yet filled; the game starts once these are empty.
+    pub open_seats: Vec<u8>,
+    pub over: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum ClientMsg {
+    /// Re-request the lobby listing (it is also pushed on connect).
+    ListLobby,
+    /// Create a game; the creator is auto-seated at the first human seat,
+    /// or attached as a spectator if there is none.
+    CreateGame { config: GameConfig },
+    /// `seat: None` joins as a spectator.
+    Join { game: GameId, seat: Option<u8> },
+    Act { action: Action },
+    SetPace { ms: u64 },
+    /// Leave the current game or replay. A vacated human seat in a running
+    /// game is taken over by the fallback bot, exactly like a disconnect.
+    Leave,
+    /// `name` is a path from [`ServerMsg::Lobby`]'s replay list.
+    LoadReplay { name: String },
+    /// Scrub the loaded replay to the state after the first `index` actions.
+    Seek { index: u32 },
+}
+
+/// The action at a replay position, with the bot's annotation.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReplayActionView {
+    pub seat: u8,
+    pub action: Action,
+    pub note: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum ServerMsg {
+    Lobby {
+        maps: Vec<String>,
+        bots: Vec<String>,
+        games: Vec<GameInfo>,
+        replays: Vec<String>,
+    },
+    /// Sent on being attached to a game (as creator, joiner, or spectator).
+    /// `seat: None` = spectating. The map arrives validated by construction.
+    GameStarted {
+        game: GameId,
+        map: Box<Map>,
+        ruleset: Ruleset,
+        seat: Option<u8>,
+        seats: Vec<String>,
+    },
+    /// Pushed to each seated client after every applied action (and on
+    /// attach). `legal` is non-empty iff it is this client's turn to act.
+    State {
+        view: PlayerView,
+        legal: Vec<Action>,
+    },
+    /// Spectator counterpart of `State`: one view per seat.
+    SpectatorState { views: Vec<PlayerView> },
+    /// What `apply` returned, redacted per recipient (unredacted for
+    /// spectators). Supplementary to `State`; clients need not apply them.
+    Events { events: Vec<Event> },
+    GameOver { scores: Vec<FinalScore> },
+    ReplayLoaded {
+        map: Box<Map>,
+        ruleset: Ruleset,
+        seats: Vec<String>,
+        num_actions: u32,
+    },
+    /// Scrub result: the state after `index` actions, all seats' views, and
+    /// the action that produced this state (`None` at index 0).
+    ReplayState {
+        index: u32,
+        views: Vec<PlayerView>,
+        last: Option<ReplayActionView>,
+    },
+    Error { message: String },
+}

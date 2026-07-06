@@ -9,11 +9,11 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Instant;
 
-use ttr_bots::{Bot, create_bot};
+use ttr_bots::{Bot, bot_seed, create_bot};
 use ttr_engine::{FinalScore, GameRng, GameState, Map, Ruleset};
+use ttr_protocol::{REPLAY_SCHEMA, ReplayLine, write_jsonl};
 
 use crate::lineup::{duel_lineups, melee_lineups, rotations};
-use crate::replay::{REPLAY_SCHEMA, ReplayLine, write_jsonl};
 use crate::summary::{Summary, summarize, win_shares};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -33,8 +33,6 @@ impl Mode {
 
 pub struct Config {
     pub map: Map,
-    /// The map asset in source form, embedded into every replay header.
-    pub map_json: serde_json::Value,
     pub ruleset: Ruleset,
     /// Distinct bot registry names; lineups are multisets over this pool.
     pub pool: Vec<String>,
@@ -140,7 +138,7 @@ pub fn play_game(config: &Config, spec: &GameSpec) -> (Vec<ReplayLine>, GameResu
     let mut lines = vec![ReplayLine::Header {
         schema: REPLAY_SCHEMA,
         map_name: map.name.clone(),
-        map: config.map_json.clone(),
+        map: map.clone(),
         ruleset: config.ruleset,
         seed: spec.seed,
         seats: seat_names.clone(),
@@ -202,15 +200,3 @@ pub fn play_game(config: &Config, spec: &GameSpec) -> (Vec<ReplayLine>, GameResu
     (lines, result)
 }
 
-/// Per-(game, seat) bot seed: deterministic, uncorrelated with the game seed
-/// that drives the deck (so a bot cannot accidentally "know" the shuffle).
-pub fn bot_seed(game_seed: u64, seat: usize) -> u64 {
-    splitmix64(game_seed ^ (seat as u64 + 1).wrapping_mul(0xA24B_AED4_963E_E407))
-}
-
-fn splitmix64(x: u64) -> u64 {
-    let mut z = x.wrapping_add(0x9E37_79B9_7F4A_7C15);
-    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-    z ^ (z >> 31)
-}

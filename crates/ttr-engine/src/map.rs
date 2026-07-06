@@ -1,6 +1,13 @@
 //! Map data: cities, routes, tickets. Loaded from JSON at runtime; string city
 //! ids in the file are interned to dense indices for the engine.
+//!
+//! `Map` round-trips through its *source form*: `Serialize` projects back to
+//! the asset-file shape (string city ids, `"gray"`, no derived fields) and
+//! `Deserialize` runs the full validation, so every door into the type checks
+//! structure. A consequence: re-serializing emits the canonical source form,
+//! not the original file bytes — unknown extra fields do not survive.
 
+use serde::de::Error as _;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fmt;
@@ -41,7 +48,7 @@ pub type CityId = u16;
 pub type RouteId = u16;
 pub type TicketId = u16;
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug)]
 pub struct City {
     /// Stable string id from the JSON file (used in route/ticket references).
     pub key: String,
@@ -50,7 +57,7 @@ pub struct City {
     pub y: f32,
 }
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug)]
 pub struct Route {
     pub from: CityId,
     pub to: CityId,
@@ -70,7 +77,7 @@ pub struct Ticket {
     pub points: u8,
 }
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug)]
 pub struct Map {
     pub name: String,
     pub cities: Vec<City>,
@@ -160,10 +167,10 @@ struct RawTicket {
     points: u8,
 }
 
-impl Map {
-    pub fn from_json(s: &str) -> Result<Map, MapError> {
-        let raw: RawMap = serde_json::from_str(s).map_err(MapError::Json)?;
+impl TryFrom<RawMap> for Map {
+    type Error = MapError;
 
+    fn try_from(raw: RawMap) -> Result<Map, MapError> {
         let mut index: HashMap<&str, CityId> = HashMap::new();
         for (i, c) in raw.cities.iter().enumerate() {
             if index.insert(&c.id, i as CityId).is_some() {
@@ -263,6 +270,107 @@ impl Map {
             double_route_min_players: raw.double_route_min_players,
             trains_per_player: raw.trains_per_player,
         })
+    }
+}
+
+/// Deserialization is the raw source form followed by full validation, so
+/// there is no door into `Map` that skips the structural checks.
+impl<'de> Deserialize<'de> for Map {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Map, D::Error> {
+        let raw = RawMap::deserialize(deserializer)?;
+        Map::try_from(raw).map_err(D::Error::custom)
+    }
+}
+
+/// Serialization projects back to the source form: string city ids, `"gray"`
+/// for gray routes, derived fields (`double_with`) omitted.
+impl Serialize for Map {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        #[derive(Serialize)]
+        struct OutCity<'a> {
+            id: &'a str,
+            name: &'a str,
+            x: f32,
+            y: f32,
+        }
+        #[derive(Serialize)]
+        struct OutRoute<'a> {
+            from: &'a str,
+            to: &'a str,
+            length: u8,
+            color: &'static str,
+            path: &'a [[f32; 2]],
+        }
+        #[derive(Serialize)]
+        struct OutTicket<'a> {
+            from: &'a str,
+            to: &'a str,
+            points: u8,
+        }
+        #[derive(Serialize)]
+        struct Out<'a> {
+            name: &'a str,
+            cities: Vec<OutCity<'a>>,
+            routes: Vec<OutRoute<'a>>,
+            tickets: Vec<OutTicket<'a>>,
+            double_route_min_players: u8,
+            trains_per_player: u8,
+        }
+
+        let key = |id: CityId| self.cities[id as usize].key.as_str();
+        Out {
+            name: &self.name,
+            cities: self
+                .cities
+                .iter()
+                .map(|c| OutCity {
+                    id: &c.key,
+                    name: &c.name,
+                    x: c.x,
+                    y: c.y,
+                })
+                .collect(),
+            routes: self
+                .routes
+                .iter()
+                .map(|r| OutRoute {
+                    from: key(r.from),
+                    to: key(r.to),
+                    length: r.length,
+                    color: match r.color {
+                        None => "gray",
+                        Some(Color::Purple) => "purple",
+                        Some(Color::Blue) => "blue",
+                        Some(Color::Orange) => "orange",
+                        Some(Color::White) => "white",
+                        Some(Color::Green) => "green",
+                        Some(Color::Yellow) => "yellow",
+                        Some(Color::Black) => "black",
+                        Some(Color::Red) => "red",
+                    },
+                    path: &r.path,
+                })
+                .collect(),
+            tickets: self
+                .tickets
+                .iter()
+                .map(|t| OutTicket {
+                    from: key(t.from),
+                    to: key(t.to),
+                    points: t.points,
+                })
+                .collect(),
+            double_route_min_players: self.double_route_min_players,
+            trains_per_player: self.trains_per_player,
+        }
+        .serialize(serializer)
+    }
+}
+
+impl Map {
+    pub fn from_json(s: &str) -> Result<Map, MapError> {
+        let raw: RawMap = serde_json::from_str(s).map_err(MapError::Json)?;
+        Map::try_from(raw)
     }
 
     pub fn city_index(&self, key: &str) -> Option<CityId> {

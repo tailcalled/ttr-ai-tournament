@@ -134,12 +134,9 @@ fn build_config(args: &[String]) -> Result<Config, String> {
     let map_text = std::fs::read_to_string(&map_path)
         .map_err(|e| format!("reading {}: {e}", map_path.display()))?;
     let map = Map::from_json(&map_text).map_err(|e| format!("{}: {e}", map_path.display()))?;
-    let map_json: serde_json::Value =
-        serde_json::from_str(&map_text).expect("already parsed as a map");
 
     Ok(Config {
         map,
-        map_json,
         ruleset: Ruleset { loco_draw: rule },
         pool,
         mode,

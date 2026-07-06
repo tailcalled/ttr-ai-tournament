@@ -15,7 +15,9 @@ pub use path::RouteGraph;
 pub use random::RandomBot;
 pub use ticket::TicketFocusBot;
 
-pub trait Bot {
+/// `Send` because the server moves bots into `spawn_blocking` closures; all
+/// bots are plain data plus an RNG, so this costs nothing.
+pub trait Bot: Send {
     fn name(&self) -> &str;
 
     /// Choose one of `legal`. `budget` is an advisory deadline for search
@@ -48,4 +50,19 @@ pub fn create_bot(name: &str, map: &Map, seed: u64) -> Option<Box<dyn Bot>> {
         "ticket" => Some(Box::new(TicketFocusBot::new(map))),
         _ => None,
     }
+}
+
+/// Per-(game, seat) bot seed: deterministic, uncorrelated with the game seed
+/// that drives the deck (so a bot cannot accidentally "know" the shuffle).
+/// Shared by the tournament runner and the server so a live game and a
+/// simulated game with the same seed use identical bots.
+pub fn bot_seed(game_seed: u64, seat: usize) -> u64 {
+    splitmix64(game_seed ^ (seat as u64 + 1).wrapping_mul(0xA24B_AED4_963E_E407))
+}
+
+fn splitmix64(x: u64) -> u64 {
+    let mut z = x.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^ (z >> 31)
 }

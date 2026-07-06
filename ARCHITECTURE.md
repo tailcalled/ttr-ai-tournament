@@ -15,8 +15,10 @@ house rules.
 - **Play against bots**: a human is just another seat in a live game.
 - **House rules**: the locomotive draw rule is configurable; the USA map is data, not
   code.
-- **Dependency-light**: `serde`/`serde_json`, `rand`/`rand_chacha`, `tokio`/`axum`,
-  `wasm-bindgen`/`web-sys`/`js-sys`. Nothing else without good reason.
+- **Dependency-light**: `serde`/`serde_json`, `rand`/`rand_chacha`, `tokio`/`axum`/
+  `tower-http`, `wasm-bindgen`/`web-sys`/`js-sys` (plus `tokio-tungstenite` as a
+  dev-dependency for the server's scripted-client tests). Nothing else without good
+  reason.
 
 ## Workspace layout
 
@@ -25,14 +27,19 @@ Cargo.toml                # virtual workspace
 crates/
   ttr-engine/             # pure rules; deps: serde, serde_json, rand, rand_chacha
   ttr-bots/               # Bot trait + strategies; deps: ttr-engine (RNG via engine's GameRng)
-  ttr-runner/             # native tournament CLI; deps: engine, bots, serde, serde_json
-  ttr-server/             # axum server; deps: engine, bots, tokio, axum
-  ttr-web/                # WASM UI; deps: engine, wasm-bindgen, web-sys, js-sys
+  ttr-protocol/           # replay format + websocket wire types; deps: engine, serde, serde_json
+  ttr-runner/             # native tournament CLI; deps: engine, bots, protocol
+  ttr-server/             # axum server; deps: engine, bots, protocol, tokio, axum, tower-http
+  ttr-web/                # WASM UI; deps: engine, protocol, wasm-bindgen, web-sys, js-sys
 assets/maps/usa.json
 replays/                  # gitignored output
 ```
 
-The workspace's `default-members` are the four native crates, so root-level
+`ttr-protocol` exists because `ttr-web` cannot depend on `ttr-server` (that would
+drag tokio/axum into WASM): it holds the JSONL replay format (shared by runner and
+server) and the websocket message types — pure serde data, no IO, no async.
+
+The workspace's `default-members` are the native crates, so root-level
 `cargo build` / `cargo test` skip `ttr-web` (which compiles natively but pointlessly).
 The web artifact is built with `wasm-pack build crates/ttr-web`.
 
@@ -197,6 +204,14 @@ routes are identified implicitly: two route entries sharing an endpoint pair (th
 or more is a load error). `color: "gray"` marks a gray route. The deck composition
 (12 per color + 14 locos) and all other rules stay hard-coded.
 
+`Map` round-trips through this *source form*: `Deserialize` parses the raw shape and
+then runs the full validation (so every door into the type checks structure — there
+is no separate unvalidated path), and `Serialize` projects back to it (string city
+ids, `"gray"`, derived fields like the double-route pairing omitted). That is what
+lets replay headers and the `GameStarted` wire message embed a typed `Map` directly.
+One consequence: re-serializing emits the canonical source form, not the original
+file bytes — unknown extra fields in a map file do not survive into replays.
+
 `assets/maps/testmap.json` is a hand-made 10-city map used by the engine tests
 (small enough that random games exercise train exhaustion, ticket-deck depletion,
 and deck reshuffles); the real USA map is milestone 2.5 — a data-entry task with its
@@ -205,7 +220,7 @@ own validation tests, after which tournament results start to matter.
 ## Bots (`ttr-bots`)
 
 ```rust
-trait Bot {
+trait Bot: Send {   // Send: the server moves bots into spawn_blocking
     fn name(&self) -> &str;
     fn act(&mut self, map: &Map, view: &PlayerView, legal: &[Action],
            budget: Option<Duration>) -> Action;
@@ -213,6 +228,7 @@ trait Bot {
 }
 
 fn create_bot(name: &str, map: &Map, seed: u64) -> Option<Box<dyn Bot>>;
+fn bot_seed(game_seed: u64, seat: usize) -> u64;  // shared by runner and server
 ```
 
 - Bots are constructed fresh per game through the `create_bot` factory: `map` at
@@ -257,45 +273,71 @@ ttr-runner --map assets/maps/usa.json --locomotive-rule official \
   `summary.json` reports win rates and mean scores (mean score has far lower variance
   and is the better statistic for house-rule comparisons).
 - Parallelism: one worker thread per core over a work queue (`std::thread`, no rayon).
-- Output: one JSONL replay per game — header `(ruleset, embedded full map JSON, seed,
+- Output: one JSONL replay per game — header `(ruleset, embedded full map, seed,
   seats, mode)`, then the action log with per-action bot notes and elapsed µs, then
   final scores with per-player stats (tickets completed/failed, routes claimed,
-  longest route). Replays embed the map in source form so they stay valid if the
-  asset file changes; readers re-validate through `Map::from_json` (the only door
-  into the `Map` type — it interns city ids and checks structure, which is why `Map`
-  itself is `Serialize`-only). Plus `summary.json` with the aggregates.
+  longest route). The format (`ReplayLine`) lives in `ttr-protocol`; the server
+  writes the same format for live games and reads it for replay viewing. Replays
+  embed the map in source form (via `Map`'s round-tripping serde) so they stay valid
+  if the asset file changes, and deserializing the header re-validates the map.
+  Plus `summary.json` with the aggregates.
 - **`ttr-correlate`** (companion binary): rank-correlates any set of `summary.json`
   files — does 1v1 predict melee? do rankings transfer across maps or loco rules? —
   keeping the runner itself stateless across runs.
 
 ## Server (`ttr-server`)
 
-- `GET /` serves the built WASM bundle and static files; `GET /ws` is the single
-  websocket endpoint. Wire protocol is `serde_json` of types shared with the engine
-  crate:
-  - `ServerMsg::{Lobby, GameStarted { map, ruleset, seat }, State { view, legal },
-    Event(Event), GameOver { scores }}`
-  - `ClientMsg::{CreateGame { config }, Join, Act(Action), SetPace(ms),
-    LoadReplay(..) }`
-- Each live game is one tokio task holding the `GameState` and a set of seats:
+`GET /` serves the built WASM bundle via `tower-http`'s `ServeDir` (when started
+with `--static-dir`); `GET /ws` is the single websocket endpoint. The wire protocol
+(`ttr-protocol::wire`) is `serde_json` text frames of tagged enums built from engine
+types:
 
-  ```rust
-  enum Seat {
-      Local(Box<dyn Bot>),                                   // via spawn_blocking
-      Remote { to_client: Sender<..>, from_client: Receiver<Action> },  // humans
-  }
-  ```
+- `ClientMsg::{ListLobby, CreateGame { config }, Join { game, seat },
+  Act { action }, SetPace { ms }, Leave, LoadReplay { name }, Seek { index }}`
+- `ServerMsg::{Lobby, GameStarted, State { view, legal }, SpectatorState { views },
+  Events { events }, GameOver { scores }, ReplayLoaded, ReplayState, Error}`
 
-  The loop: ask the pending seat for an action, apply, broadcast, repeat. Human
-  slowness is just an awaited channel; there is no timeout by default (add a
-  configurable one only if it ever matters). A closed channel (disconnect) offers the
-  seat to a fallback bot or aborts. `spawn_blocking` around bot calls keeps a future
-  500ms MCTS think from stalling the tokio worker.
-- **Spectating pace**: bots answer instantly, so the loop sleeps a configurable delay
-  between moves when no human seat is pending; adjustable live from the UI.
-- **Replays are scrubbed server-side**: the server loads a JSONL replay and re-applies
-  action prefixes on scrub commands (correct by construction, thanks to determinism).
-  Keeps the client dumb; latency is irrelevant on localhost.
+**Lobby and lifecycle.** The server hosts any number of concurrent games in a
+registry. `Lobby` (pushed on connect, re-requested with `ListLobby`) lists the map
+assets (file stems under `--maps`), the bot registry names, running games with their
+open seats, and every `.jsonl` under `--replays`. `GameConfig` names the map, the
+ruleset, a seat list (`Human | Bot(name)`), an optional seed (default: entropy;
+either way it is recorded in the replay), the fallback bot, and the initial pace.
+The creator is auto-seated at the first human seat (spectator if there is none);
+others `Join` a specific seat or spectate; a game starts once every human seat is
+filled. Spectators are unlimited.
+
+**Game loop.** Each live game is one tokio task owning the `GameState` and its
+seats; connections talk to it over a command channel. The loop: ask the pending
+seat for an action, apply, broadcast, repeat. Bot calls run under `spawn_blocking`
+(a future 500ms MCTS think must not stall the tokio worker); human slowness is just
+an awaited command, with no timeout by default. An illegal human action gets an
+`Error` plus a fresh `State` and the turn stays open. A disconnected (or `Leave`-ing)
+human seat is taken over by the configured fallback bot mid-game, or reopens if the
+game has not started. Live games are recorded in the same JSONL replay format the
+runner writes, into the replays dir, so any played game can be reviewed.
+
+**Information discipline.** Clients are trusted (localhost), but the protocol still
+only sends each seat what its player may know: a seated client gets its own
+`PlayerView`, events redacted through `Event::redact_for`, and the legal-action list
+only when it is that seat's turn — the legal list enumerates affordable `ClaimRoute`
+payments, which would leak the current player's hand if broadcast. Spectators are
+omniscient by design (observing bot play is the point): they get **every seat's
+view** (`SpectatorState { views }` — the union is full knowledge of hands and
+tickets, while deck order stays hidden) and unredacted events. This reuses
+`GameState::view` per seat instead of adding a second view type; the board renders
+from any element (all views agree on public state), the HUD reads seat *i*'s panel
+from `views[i]`, and the few-KB redundancy is irrelevant on localhost.
+
+**Spectating pace**: bots answer instantly, so the loop sleeps a configurable delay
+before bot moves (still serving commands); adjustable live via `SetPace`.
+
+**Replays are scrubbed server-side**: `LoadReplay` parses a JSONL file and answers
+`ReplayLoaded` (map, ruleset, seats, action count); each `Seek { index }` rebuilds
+the state by re-applying the action prefix (correct by construction, thanks to
+determinism) and answers `ReplayState` with all seats' views plus the action and
+bot note at that position. Keeps the client dumb; latency is irrelevant on
+localhost. Stepping/autoplay is client-driven (a stream of `Seek`s).
 
 ## Web UI (`ttr-web`)
 
@@ -331,7 +373,8 @@ Each milestone ends runnable and verified.
    results that matter land here.*
 3. **Server + wire protocol.** Lobby, game loop, spectate pacing, replay loading.
    Verify: a scripted websocket client plays a full game as a human seat against two
-   bots.
+   bots (checking event redaction); a spectator watches a bots-only game
+   omnisciently; the recorded live replay loads and scrubs to both ends.
 4. **WASM UI, spectate first.** Board renderer + HUD against `State` pushes —
    watching live bot games is read-only and derisks all rendering. Then play mode
    (input), then the replay viewer with scrubbing and annotations.

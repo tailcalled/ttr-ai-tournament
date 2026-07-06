@@ -4,7 +4,7 @@
 use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
-use ttr_engine::FinalScore;
+pub use ttr_protocol::win_shares;
 
 use crate::run::{Config, GameResult};
 
@@ -32,19 +32,6 @@ pub struct BotSummary {
     pub mean_tickets_completed: f64,
     pub mean_tickets_failed: f64,
     pub mean_longest_route: f64,
-}
-
-/// 1/k to each of the k winners. Official tiebreakers: highest score, then
-/// most completed tickets, then holding the longest-route bonus; a residual
-/// tie splits the win.
-pub fn win_shares(scores: &[FinalScore]) -> Vec<f64> {
-    let key = |s: &FinalScore| (s.total, s.tickets_completed, s.longest_route_bonus);
-    let best = scores.iter().map(key).max().expect("at least one player");
-    let winners = scores.iter().filter(|s| key(s) == best).count();
-    scores
-        .iter()
-        .map(|s| if key(s) == best { 1.0 / winners as f64 } else { 0.0 })
-        .collect()
 }
 
 pub fn summarize(config: &Config, results: &[GameResult]) -> Summary {

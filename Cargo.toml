@@ -1,6 +1,12 @@
 [workspace]
 resolver = "3"
-members = ["crates/ttr-engine", "crates/ttr-bots", "crates/ttr-runner"]
+members = [
+    "crates/ttr-engine",
+    "crates/ttr-bots",
+    "crates/ttr-protocol",
+    "crates/ttr-runner",
+    "crates/ttr-server",
+]
 
 [workspace.package]
 edition = "2024"
@@ -10,6 +16,10 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 rand = "0.9"
 rand_chacha = "0.9"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "net", "fs"] }
+axum = { version = "0.8", features = ["ws"] }
+tower-http = { version = "0.6", features = ["fs"] }
+tokio-tungstenite = "0.26"
 
 # The fuzz test plays thousands of full games; debug-mode is needlessly slow.
 [profile.test]

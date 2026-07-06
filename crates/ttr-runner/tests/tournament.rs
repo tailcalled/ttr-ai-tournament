@@ -63,7 +63,6 @@ fn test_config(out: PathBuf, threads: usize) -> Config {
     let text = std::fs::read_to_string(path).expect("test map file");
     Config {
         map: Map::from_json(&text).expect("valid test map"),
-        map_json: serde_json::from_str(&text).expect("valid JSON"),
         ruleset: Ruleset::default(),
         pool: vec!["random".into(), "greedy".into()],
         mode: Mode::Melee,
