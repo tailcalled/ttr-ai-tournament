@@ -10,6 +10,11 @@ pub fn test_map() -> Map {
     Map::from_json(&std::fs::read_to_string(path).expect("test map file")).expect("valid test map")
 }
 
+pub fn usa_map() -> Map {
+    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../assets/maps/usa.json");
+    Map::from_json(&std::fs::read_to_string(path).expect("usa map file")).expect("valid usa map")
+}
+
 /// Look up a route by city keys and color name (`None` = gray).
 pub fn route_id(map: &Map, from: &str, to: &str, color: Option<Color>) -> RouteId {
     let from = map.city_index(from).unwrap();
