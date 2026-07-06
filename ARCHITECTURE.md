@@ -63,11 +63,15 @@ time or players-as-processes; it is driven entirely by `apply(action)` from outs
 - **Cards as counts, not vecs.** `Hand = [u8; 9]` (8 colors + locomotive).
   `GameState` is cheap to clone, which is what makes simulation (MCTS-style) bots
   viable.
-- **Canonical payments.** `ClaimRoute { route: RouteId, color: Color, locos: u8 }`
-  rather than a list of cards. The engine enumerates the affordable `(color, locos)`
-  pairs per route; no duplicate-permutation blowup.
+- **Canonical payments.** `ClaimRoute { route: RouteId, color: Option<Color>, locos: u8 }`
+  rather than a list of cards. `color` is the non-loco color paid, `None` iff the
+  payment is all locomotives — so each real payment appears exactly once in the legal
+  list; no duplicate-permutation blowup.
 - **Determinism.** The RNG is seeded and lives inside `GameState`. A game is fully
   described by `(ruleset, map, seed, action log)`; that tuple is the replay format.
+- **Map passed by reference.** `GameState` holds no map pointer;
+  `apply`/`legal_actions`/`determinize` take `&Map` (keeps states plain data and
+  cheap to clone).
 
 ### Turn structure
 
@@ -85,8 +89,8 @@ enum TurnPhase {
 }
 
 enum Action {
-    ClaimRoute { route: RouteId, color: Color, locos: u8 },
-    DrawFaceUp(usize),
+    ClaimRoute { route: RouteId, color: Option<Color>, locos: u8 },
+    DrawFaceUp(u8),
     DrawBlind,
     DrawTickets,
     KeepTickets(u8),   // bitmask over the drawn tickets
@@ -96,7 +100,21 @@ enum Action {
 
 `Pass` exists solely for the degenerate case where a player has no legal action
 (decks exhausted, nothing affordable); the engine only ever includes it in the legal
-list when it is the only option.
+list when it is the only option. A `Pass` can also end a half-finished draw turn
+(one card drawn, no second draw available). If every player passes their whole turn
+consecutively, the game is deadlocked and the engine ends it with normal scoring —
+this guarantees termination for fuzzing and degenerate maps.
+
+**Game open**: initial tickets (3 dealt, keep ≥ 2) are chosen through the same
+`ChoosingTickets` phase, sequentially in seat order before turn 1. The tabletop
+version is simultaneous, but choices are hidden, so nothing leaks.
+
+**Edge rules** (official where a ruling exists, documented here where not):
+returned tickets go to the bottom of the ticket deck; `DrawTickets` is legal only
+while the ticket deck is non-empty and deals up to 3; the three-loco row flush is
+skipped when deck + discard hold fewer than 3 non-loco cards (else it could loop
+forever); a claim payment can restock an exhausted supply, which refills the
+face-up row.
 
 ### Legal actions
 
@@ -109,14 +127,19 @@ player-count restriction (and the one-route-per-pair rule) is enforced in
 ### Hidden information
 
 Bots and the UI only ever receive a `PlayerView`: own hand, own tickets, face-up row,
-deck/discard counts, opponents' train counts, hand sizes, and claimed routes. The
-engine holds the full `GameState`; cheating is structurally impossible, and bots see
-exactly what a human sees.
+deck count, the full discard composition, and per-seat public info (train counts,
+hand sizes, ticket counts, route points) plus claimed routes. The discard is public
+because cards only reach it via route payments and row flushes, both visible — a
+perfect-memory human could reconstruct it, so bots get it directly. The engine holds
+the full `GameState`; cheating is structurally impossible, and bots see exactly what
+an attentive human sees. Drawn-but-unchosen tickets are visible only to the seat
+choosing them.
 
-`PlayerView::determinize(&mut rng) -> GameState` samples a full state consistent with
-the view (pool unseen cards, shuffle, deal opponents' hands of known sizes; likewise
-for tickets). Together with cheap cloning this is the whole affordance simulation bots
-need.
+`PlayerView::determinize(&Map, seed) -> GameState` samples a full state consistent
+with the view (pool unseen cards, shuffle, deal opponents' hands of known sizes;
+likewise for tickets). Together with cheap cloning this is the whole affordance
+simulation bots need. Accepted fidelity loss: tickets a player returned sit at the
+bottom of the real ticket deck but are sampled uniformly.
 
 ### Events
 
@@ -144,9 +167,11 @@ enum LocoDrawRule {
 }
 ```
 
-Blind-drawn locos are never restricted. The three-face-up-locos-flush-the-row rule
-applies under all variants (note it interacts with `Unrestricted`: the row flushes
-before three locos could ever be showing).
+Blind-drawn locos are never restricted. Under `SecondMustBeBlind`, a face-up loco is
+legal as the *second* card — the rule only punishes taking one first, by removing
+the choice for the second draw. The three-face-up-locos-flush-the-row rule applies
+under all variants (note it interacts with `Unrestricted`: the row flushes before
+three locos could ever be showing).
 
 ## Map data (`assets/maps/usa.json`)
 
@@ -161,9 +186,21 @@ start — custom maps require zero client changes.
   "routes": [ { "from": "seattle", "to": "helena", "length": 6,
                 "color": "yellow", "path": [[62,41],[95,60],[130,72]] } ],
   "tickets": [ { "from": "seattle", "to": "new_york", "points": 22 } ],
-  "double_route_min_players": 4
+  "double_route_min_players": 4,
+  "trains_per_player": 45
 }
 ```
+
+`double_route_min_players` (default 4) and `trains_per_player` (default 45) are map
+data because they scale with map size — the small test map uses 3 and 15. Double
+routes are identified implicitly: two route entries sharing an endpoint pair (three
+or more is a load error). `color: "gray"` marks a gray route. The deck composition
+(12 per color + 14 locos) and all other rules stay hard-coded.
+
+`assets/maps/testmap.json` is a hand-made 10-city map used by the engine tests
+(small enough that random games exercise train exhaustion, ticket-deck depletion,
+and deck reshuffles); the real USA map lands with milestone 2, when tournament
+results start to matter.
 
 ## Bots (`ttr-bots`)
 
