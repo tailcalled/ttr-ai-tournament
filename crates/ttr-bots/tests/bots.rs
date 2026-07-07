@@ -53,11 +53,13 @@ fn play(map: &Map, ruleset: &Ruleset, names: &[&str], seed: u64) -> (Vec<Action>
 #[test]
 fn all_bots_play_legal_terminating_games() {
     let map = test_map();
-    let lineups: [&[&str]; 4] = [
+    let lineups: [&[&str]; 6] = [
         &["random", "greedy", "ticket"],
         &["greedy", "ticket"],
         &["random", "random", "greedy", "ticket"],
         &["ticket", "greedy", "ticket"],
+        &["longpaths", "greedy", "ticket"],
+        &["longpaths", "longpaths", "longpaths"],
     ];
     for rule in [
         LocoDrawRule::Official,
@@ -78,8 +80,8 @@ fn bots_are_deterministic() {
     let map = test_map();
     let ruleset = Ruleset::default();
     for seed in [7, 42, 1234] {
-        let a = play(&map, &ruleset, &["random", "greedy", "ticket"], seed);
-        let b = play(&map, &ruleset, &["random", "greedy", "ticket"], seed);
+        let a = play(&map, &ruleset, &["random", "greedy", "ticket", "longpaths"], seed);
+        let b = play(&map, &ruleset, &["random", "greedy", "ticket", "longpaths"], seed);
         assert_eq!(a, b, "same seed must replay identically");
     }
 }

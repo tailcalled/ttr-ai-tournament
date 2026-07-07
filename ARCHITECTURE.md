@@ -248,7 +248,9 @@ fn bot_seed(game_seed: u64, seat: usize) -> u64;  // shared by runner and server
 
 Initial stable: `RandomBot` (uniform over legal; doubles as the engine fuzzer),
 `GreedyRouteBot` (claim the longest affordable route, else draw toward one),
-`TicketFocusBot` (shortest-path toward incomplete tickets, drafts needed colors).
+`TicketFocusBot` (shortest-path toward incomplete tickets, drafts needed colors),
+`LongPathsBot` (ignores tickets — hoards cards until it can claim the longest
+route still available, repeats; forced ticket picks keep the lowest-point ones).
 
 ## Tournament runner (`ttr-runner`)
 

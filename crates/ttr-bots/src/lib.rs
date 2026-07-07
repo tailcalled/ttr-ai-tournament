@@ -6,11 +6,13 @@ use std::time::Duration;
 use ttr_engine::{Action, Map, PlayerView};
 
 mod greedy;
+mod longpaths;
 mod path;
 mod random;
 mod ticket;
 
 pub use greedy::GreedyRouteBot;
+pub use longpaths::LongPathsBot;
 pub use path::RouteGraph;
 pub use random::RandomBot;
 pub use ticket::TicketFocusBot;
@@ -37,7 +39,7 @@ pub trait Bot: Send {
 }
 
 /// Registry names accepted by [`create_bot`] and the runner's `--bots` flag.
-pub const BOT_NAMES: [&str; 3] = ["random", "greedy", "ticket"];
+pub const BOT_NAMES: [&str; 4] = ["random", "greedy", "ticket", "longpaths"];
 
 /// Construct a bot by registry name. Bots are created fresh per game: `map`
 /// allows construction-time precomputation, and `seed` makes stochastic bots
@@ -48,6 +50,7 @@ pub fn create_bot(name: &str, map: &Map, seed: u64) -> Option<Box<dyn Bot>> {
         "random" => Some(Box::new(RandomBot::new(seed))),
         "greedy" => Some(Box::new(GreedyRouteBot::new(map))),
         "ticket" => Some(Box::new(TicketFocusBot::new(map))),
+        "longpaths" => Some(Box::new(LongPathsBot::new(map))),
         _ => None,
     }
 }

@@ -92,7 +92,7 @@ async fn human_seat_plays_a_full_game_against_two_bots() {
         panic!("expected lobby on connect");
     };
     assert!(maps.contains(&"testmap".to_string()) && maps.contains(&"usa".to_string()));
-    assert_eq!(bots.len(), 3);
+    assert_eq!(bots, ttr_bots::BOT_NAMES.map(String::from));
 
     client
         .send(&ClientMsg::CreateGame {
